@@ -9,6 +9,7 @@ import {
 import * as api from "../api";
 import type { Task, Level, RecStatus } from "../api";
 import PageHeader from "../components/PageHeader";
+import DataSourceBanner from "../components/DataSourceBanner";
 import Linkify from "../components/Linkify";
 import Spinner from "../components/Spinner";
 import TaskAssistant, { AssistantFab } from "./TaskAssistant";
@@ -201,6 +202,8 @@ export default function TasksPage() {
   };
 
   const { data: tasks, isLoading } = useQuery({ queryKey: ["tasks", cid], queryFn: () => api.listTasks(cid), enabled: !!cid });
+  const { data: datasets } = useQuery({ queryKey: ["datasets", cid], queryFn: () => api.listDatasets(cid), enabled: !!cid });
+  const { data: scan } = useQuery({ queryKey: ["site-scan", cid], queryFn: () => api.getLatestSiteScan(cid), enabled: !!cid });
   const invalidate = () => qc.invalidateQueries({ queryKey: ["tasks", cid] });
 
   const plan = useMutation({ mutationFn: () => api.generateWorkPlan(cid), onSuccess: invalidate });
@@ -282,6 +285,10 @@ export default function TasksPage() {
   for (const s of planSubs) { const k = s.due_date || "ללא תאריך"; if (!byDate.has(k)) byDate.set(k, []); byDate.get(k)!.push(s); }
   const dateKeys = [...byDate.keys()].sort((a, b) => (a === "ללא תאריך" ? 1 : b === "ללא תאריך" ? -1 : a.localeCompare(b)));
   const todayIso = new Date().toISOString().slice(0, 10);
+  // Was new data (uploads / site scan) added after the plan was built? Then the plan doesn't include it yet.
+  const planBuiltAt = pillars.length ? pillars.reduce((m, p) => (p.created_at > m ? p.created_at : m), pillars[0].created_at) : null;
+  const newestData = [datasets?.[0]?.created_at, scan?.status === "done" ? (scan.finished_at || scan.started_at) : null].filter(Boolean).sort().pop() as string | undefined;
+  const planStale = !!planBuiltAt && !!newestData && new Date(newestData) > new Date(planBuiltAt);
 
   return (
     <div>
@@ -302,6 +309,12 @@ export default function TasksPage() {
         }
       />
 
+      <DataSourceBanner cid={cid} />
+      {planStale && !plan.isPending && (
+        <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+          תכנית העבודה נבנתה ב-{new Date(planBuiltAt!).toLocaleDateString("he-IL")}, ומאז נוספו נתונים חדשים (העלאה או סריקה מ-{new Date(newestData!).toLocaleDateString("he-IL")}). המשימות הקיימות לא משתנות מעצמן. כדי שהתכנית תכלול את הנתונים החדשים, לחץ "בנה תכנית מחדש" (משימות ידניות נשמרות), או קבל החלטות על המילים החדשות בלשונית <Link to={`/clients/${cid}/structure`} className="underline font-medium">ביטויי יעד</Link>.
+        </div>
+      )}
       {plan.isError && <div className="mb-4 bg-rose-50 border border-rose-200 rounded-lg p-3 text-sm text-rose-700">שגיאה בבניית התכנית: {(plan.error as any)?.message}</div>}
       {plan.isSuccess && <div className="mb-4 bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-sm text-emerald-700">נבנתה תכנית: {(plan.data as any).pillars} עמודי תווך, {(plan.data as any).created} תתי-משימות.{(plan.data as any).note ? ` ${(plan.data as any).note}` : ""}</div>}
 

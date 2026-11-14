@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Upload, Loader2, FileSpreadsheet, Trash2, FolderUp, Download, Eye, X, CalendarRange, Pencil, Check, Sparkles } from "lucide-react";
+import { Upload, Loader2, FileSpreadsheet, Trash2, FolderUp, Download, Eye, X, CalendarRange, Pencil, Check, Sparkles, UploadCloud } from "lucide-react";
 import * as api from "../api";
 import type { UploadedDataset } from "../api";
 import PageHeader from "../components/PageHeader";
 import Spinner from "../components/Spinner";
 import UploadSummary, { type UploadResultRow } from "../components/UploadSummary";
 import SiteScanPanel from "../components/SiteScanPanel";
-import { NewDataNotice } from "../components/DataSourceBanner";
+import DataSourceBanner, { NewDataNotice } from "../components/DataSourceBanner";
 import { expandFile, isSupported } from "../lib/fileImport";
 import { parseCsv, downloadText } from "../lib/csv";
 import { type PeriodChoice, periodOf, periodText, loadChoice, saveChoice } from "../lib/period";
@@ -70,7 +70,9 @@ function FileViewer({ d, onClose }: { d: UploadedDataset; onClose: () => void })
   );
 }
 
-function DatasetRow({ d, onRemove }: { d: UploadedDataset; onRemove: () => void }) {
+const shortUrl = (u: string) => { try { return decodeURIComponent(u).replace(/^https?:\/\/[^/]+/i, "") || "/"; } catch { return u; } };
+
+function DatasetRow({ d, onRemove, checked, onCheck }: { d: UploadedDataset; onRemove: () => void; checked: boolean; onCheck: (v: boolean) => void }) {
   const qc = useQueryClient();
   const [view, setView] = useState(false);
   const [edit, setEdit] = useState(false);
@@ -84,7 +86,8 @@ function DatasetRow({ d, onRemove }: { d: UploadedDataset; onRemove: () => void 
   const mapped = d.mapping ? Object.entries(d.mapping).filter(([, v]) => v && v !== "null").map(([k]) => k) : [];
   const newKws = d.new_keywords || [];
   return (
-    <li className="py-3 flex items-start gap-3">
+    <li className={`py-3 flex items-start gap-3 ${checked ? "bg-rose-50/50" : ""}`}>
+      <input type="checkbox" className="h-4 w-4 mt-1 accent-brand-600 shrink-0" checked={checked} onChange={(e) => onCheck(e.target.checked)} title="סמן למחיקה" />
       <FileSpreadsheet size={18} className="text-slate-400 shrink-0 mt-0.5" />
       <div className="flex-1 min-w-0">
         <div className="font-medium text-slate-900 flex items-center gap-2 flex-wrap">
@@ -96,7 +99,7 @@ function DatasetRow({ d, onRemove }: { d: UploadedDataset; onRemove: () => void 
         </div>
         <div className="text-xs text-slate-500">
           <span className="text-brand-600">{d.source}</span>{d.data_type ? ` · ${d.data_type}` : ""} · {d.row_count.toLocaleString()} שורות
-          {d.kw_count ? <> · <b className="text-slate-700">{d.kw_count.toLocaleString()} מילות מפתח</b></> : ""} · הועלה {new Date(d.created_at).toLocaleDateString("he-IL")}
+          {d.kw_count ? <> · <b className="text-slate-700">{d.kw_count.toLocaleString()} מילות מפתח</b></> : ""}{d.page_count ? <> · <b className="text-slate-700">{d.page_count.toLocaleString()} דפים</b></> : ""} · הועלה {new Date(d.created_at).toLocaleDateString("he-IL")}
         </div>
         <div className="text-xs text-slate-500 flex items-center gap-1 mt-0.5">
           <CalendarRange size={12} /> תקופה: {periodText(d) || <span className="text-amber-700">לא ידועה</span>}
@@ -111,6 +114,7 @@ function DatasetRow({ d, onRemove }: { d: UploadedDataset; onRemove: () => void 
         )}
         {mapped.length > 0 && <div className="text-xs text-slate-400 mt-0.5">עמודות שזוהו: {mapped.join(", ")}</div>}
         {showNew && <div className="mt-1 text-xs bg-violet-50 border border-violet-200 rounded p-2 text-violet-900">{newKws.join(", ")}</div>}
+        {(d.new_pages?.length || 0) > 0 && <div className="text-xs text-violet-700 mt-0.5">דפים חדשים: {d.new_pages!.map(shortUrl).join(" · ")}</div>}
         {dl.isError && <div className="text-xs text-rose-600">{(dl.error as Error).message}</div>}
       </div>
       <div className="flex items-center gap-1 shrink-0">
@@ -143,6 +147,41 @@ export default function DataUploadPage() {
   const invalidate = () => { for (const k of ["datasets", "uploaded-kws", "kw-seen"]) qc.invalidateQueries({ queryKey: [k, cid] }); };
 
   const remove = useMutation({ mutationFn: (id: number) => api.deleteDataset(id), onSuccess: invalidate });
+  // Bulk delete
+  const [checked, setChecked] = useState<Set<number>>(new Set());
+  const allIds = (datasets || []).map((d) => d.id);
+  const allChecked = allIds.length > 0 && allIds.every((id) => checked.has(id));
+  const setOne = (id: number, v: boolean) => setChecked((c) => { const n = new Set(c); if (v) n.add(id); else n.delete(id); return n; });
+  const removeMany = useMutation({
+    mutationFn: (ids: number[]) => api.deleteDatasets(ids),
+    onSuccess: () => { setChecked(new Set()); invalidate(); },
+  });
+  // Drag & drop (files and whole folders)
+  const [dragOver, setDragOver] = useState(false);
+  async function filesFromDrop(dt: DataTransfer): Promise<File[]> {
+    const entries = Array.from(dt.items || []).map((it) => (it as any).webkitGetAsEntry?.()).filter(Boolean);
+    if (!entries.length) return Array.from(dt.files || []);
+    const out: File[] = [];
+    const walk = async (en: any): Promise<void> => {
+      if (en.isFile) { out.push(await new Promise<File>((res, rej) => en.file(res, rej))); return; }
+      if (en.isDirectory) {
+        const reader = en.createReader();
+        for (;;) {
+          const batch: any[] = await new Promise((res, rej) => reader.readEntries(res, rej));
+          if (!batch.length) break;
+          for (const c of batch) await walk(c);
+        }
+      }
+    };
+    for (const en of entries) await walk(en);
+    return out;
+  }
+  async function onDrop(e: React.DragEvent) {
+    e.preventDefault(); setDragOver(false);
+    if (busy || customInvalid) return;
+    const fs = await filesFromDrop(e.dataTransfer);
+    if (fs.length) ingest(fs);
+  }
   const customInvalid = period.kind === "custom" && (!period.from || !period.to);
 
   // Any number of files / a folder; CSV, TSV, XLSX, XLS and ZIP (each sheet / zip entry is its own dataset).
@@ -160,7 +199,7 @@ export default function DataUploadPage() {
     for (const [i, f] of parsed.entries()) {
       try {
         const r = await api.uploadData(cid, f.name, f.text, per);
-        out.push({ file: f.name, source: r.source, data_type: r.data_type, row_count: r.row_count, date_from: r.date_from, date_to: r.date_to, kw_count: r.kw_count, new_keywords: r.new_keywords, new_pages: r.new_pages });
+        out.push({ file: f.name, source: r.source, data_type: r.data_type, row_count: r.row_count, date_from: r.date_from, date_to: r.date_to, kw_count: r.kw_count, page_count: r.page_count, new_keywords: r.new_keywords, new_pages: r.new_pages });
       } catch (e) { out.push({ file: f.name, error: (e as Error).message?.slice(0, 120) }); }
       setResults([...out]); setProg({ done: i + 1, total: parsed.length });
     }
@@ -173,6 +212,8 @@ export default function DataUploadPage() {
     <div>
       <PageHeader title="העלאת נתונים" subtitle={client ? `${client.name} · העלה קבצים מכלים נוספים — זיהוי אוטומטי` : "העלאת נתונים"} />
       {/* After an upload: how much data arrived, by source and data type, and what is new */}
+      {/* Same banner as the other tabs: which files the system is working with, and the latest scan */}
+      <DataSourceBanner cid={cid} hideUploadLink hideNotice />
       {results && <UploadSummary results={results} running={prog} skipped={skipped} onClose={() => { setResults(null); setProg(null); }} />}
       {/* Pinned: what is new since the previous upload / scan */}
       <div className="mb-4"><NewDataNotice cid={cid} /></div>
@@ -187,7 +228,16 @@ export default function DataUploadPage() {
             {period.kind === "auto" ? "המערכת תנסה לזהות את התקופה מתוך הקובץ. בייצוא של Search Console התקופה בדרך כלל לא כתובה בקובץ, ולכן עדיף לבחור אותה." : `התקופה תישמר עם כל קובץ שתעלה: ${periodText(periodOf(period) || { date_from: null, date_to: null }) || "בחר תאריך התחלה וסיום"}. אפשר לשנות אותה אחר כך ברשימת הקבצים.`}
           </p>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div
+          className={`rounded-xl border-2 border-dashed p-5 text-center transition-colors ${dragOver ? "border-brand-500 bg-brand-50" : "border-slate-300 bg-slate-50/50"} ${customInvalid ? "opacity-60" : ""}`}
+          onDragOver={(e) => { e.preventDefault(); if (!dragOver) setDragOver(true); }}
+          onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOver(false); }}
+          onDrop={onDrop}
+        >
+          <UploadCloud size={30} className={`mx-auto mb-1 ${dragOver ? "text-brand-600" : "text-slate-400"}`} />
+          <div className="text-sm font-medium text-slate-700 mb-0.5">{busy ? `מעלה… ${prog?.done}/${prog?.total}` : "גרור לכאן קבצים או תיקייה שלמה"}</div>
+          <div className="text-xs text-slate-500 mb-3">{customInvalid ? "קודם בחר תאריך התחלה וסיום לתקופה" : "או בחר בכפתורים:"}</div>
+        <div className="flex flex-wrap gap-2 justify-center">
           <label className={`btn-primary cursor-pointer inline-flex ${customInvalid ? "opacity-50 pointer-events-none" : ""}`}>
             {busy ? <Loader2 size={18} className="animate-spin" /> : <Upload size={18} />} {busy ? "מזהה ומעלה..." : "בחר קבצים להעלאה"}
             <input ref={fileRef} type="file" accept=".csv,.tsv,.txt,.xlsx,.xls,.xlsm,.zip" multiple className="hidden" onChange={onPick} disabled={busy || customInvalid} />
@@ -197,10 +247,30 @@ export default function DataUploadPage() {
             <input ref={folderRef} type="file" className="hidden" onChange={onPick} multiple disabled={busy || customInvalid} />
           </label>
         </div>
+        </div>
       </div>
 
       <div className="card">
-        <h3 className="font-semibold flex items-center gap-2 text-slate-800 mb-3"><FileSpreadsheet size={18} /> קבצים שהועלו</h3>
+        <div className="flex items-center justify-between gap-2 flex-wrap mb-3">
+          <h3 className="font-semibold flex items-center gap-2 text-slate-800"><FileSpreadsheet size={18} /> קבצים שהועלו <span className="text-xs font-normal text-slate-400">({allIds.length})</span></h3>
+          {allIds.length > 0 && (
+            <div className="flex items-center gap-3 text-sm">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-600">
+                <input type="checkbox" className="h-4 w-4 accent-brand-600" checked={allChecked} onChange={(e) => setChecked(e.target.checked ? new Set(allIds) : new Set())} /> סמן הכל
+              </label>
+              {checked.size > 0 && (
+                <>
+                  <button className="text-xs text-slate-500 hover:underline" onClick={() => setChecked(new Set())}>נקה סימון</button>
+                  <button className="btn-secondary text-xs py-1 px-2 text-rose-700 border-rose-200 hover:bg-rose-50" disabled={removeMany.isPending}
+                    onClick={() => { if (confirm(`למחוק ${checked.size} קבצים והנתונים שלהם?\nמילות מפתח שהגיעו רק מהקבצים האלה ייעלמו מלשונית ביטויי יעד (אפשר להעלות שוב).`)) removeMany.mutate([...checked]); }}>
+                    {removeMany.isPending ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />} מחק {checked.size} מסומנים
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+        {removeMany.isError && <div className="text-xs text-rose-600 mb-2">{(removeMany.error as Error).message}</div>}
         {isLoading ? (
           <Spinner />
         ) : (datasets || []).length === 0 ? (
@@ -208,7 +278,7 @@ export default function DataUploadPage() {
         ) : (
           <ul className="divide-y divide-slate-100">
             {(datasets || []).map((d: UploadedDataset) => (
-              <DatasetRow key={d.id} d={d} onRemove={() => { if (confirm("למחוק את הקובץ והנתונים שלו?")) remove.mutate(d.id); }} />
+              <DatasetRow key={d.id} d={d} checked={checked.has(d.id)} onCheck={(v) => setOne(d.id, v)} onRemove={() => { if (confirm("למחוק את הקובץ והנתונים שלו?")) remove.mutate(d.id); }} />
             ))}
           </ul>
         )}

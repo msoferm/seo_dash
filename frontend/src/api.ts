@@ -704,10 +704,10 @@ export async function setRecommendationStatus(recId: number, status: RecStatus):
 export interface UploadedDataset {
   id: number; client_id: number; filename: string | null; source: string | null; data_type: string | null;
   date_from: string | null; date_to: string | null; row_count: number; mapping: Record<string, string> | null; created_at: string;
-  kw_count: number | null; new_keywords: string[] | null; new_pages: string[] | null; period_label: string | null; storage_path: string | null;
+  kw_count: number | null; page_count: number | null; new_keywords: string[] | null; new_pages: string[] | null; period_label: string | null; storage_path: string | null;
 }
 export interface UploadPeriod { date_from: string | null; date_to: string | null; period_label: string | null }
-export interface UploadDataResult { dataset_id: number; source: string; data_type: string; row_count: number; columns: Record<string, string>; date_from: string | null; date_to: string | null; routed_to?: string | null; kw_count?: number; new_keywords?: string[]; new_pages?: string[] }
+export interface UploadDataResult { dataset_id: number; source: string; data_type: string; row_count: number; columns: Record<string, string>; date_from: string | null; date_to: string | null; routed_to?: string | null; kw_count?: number; page_count?: number; new_keywords?: string[]; new_pages?: string[] }
 /** Uploads one file: the original goes to storage (so it can be downloaded/viewed again), then it is parsed. */
 export async function uploadData(clientId: number, filename: string, content: string, period?: UploadPeriod): Promise<UploadDataResult> {
   let storage_path: string | null = null;
@@ -763,6 +763,17 @@ export async function deleteDataset(id: number): Promise<void> {
   const { error } = await supabase.from("uploaded_datasets").delete().eq("id", id);
   if (error) throw error;
   if (d?.storage_path) await supabase.storage.from("uploads").remove([d.storage_path]);
+}
+
+/** Delete several uploaded files (and their rows + stored originals) at once. */
+export async function deleteDatasets(ids: number[]): Promise<void> {
+  if (!ids.length) return;
+  const { data: ds, error: e1 } = await supabase.from("uploaded_datasets").select("id, storage_path").in("id", ids);
+  if (e1) throw e1;
+  const { error } = await supabase.from("uploaded_datasets").delete().in("id", ids);
+  if (error) throw error;
+  const paths = (ds || []).map((d) => d.storage_path).filter(Boolean) as string[];
+  if (paths.length) await supabase.storage.from("uploads").remove(paths);
 }
 
 // ===== Site crawl =====
@@ -897,6 +908,12 @@ export async function listExcludedKeywords(clientId: number): Promise<{ id: numb
 export async function excludeKeywords(clientId: number, keywords: string[]): Promise<void> {
   const { error } = await supabase.from("excluded_keywords").upsert(keywords.map((k) => ({ client_id: clientId, keyword: k.trim().toLowerCase() })), { onConflict: "client_id,keyword", ignoreDuplicates: true });
   if (error) throw error;
+}
+export async function restoreExcludedKeywords(ids: number[]): Promise<void> {
+  for (let i = 0; i < ids.length; i += 200) {
+    const { error } = await supabase.from("excluded_keywords").delete().in("id", ids.slice(i, i + 200));
+    if (error) throw error;
+  }
 }
 export async function restoreExcludedKeyword(id: number): Promise<void> {
   const { error } = await supabase.from("excluded_keywords").delete().eq("id", id);

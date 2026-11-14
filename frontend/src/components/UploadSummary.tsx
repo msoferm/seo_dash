@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { CheckCircle2, Loader2, X, ChevronDown, ChevronUp, AlertTriangle } from "lucide-react";
+import { BatchBreakdown, batchTotals } from "./DataSourceBanner";
 
 export interface UploadResultRow {
   file: string; source?: string; data_type?: string; row_count?: number;
   date_from?: string | null; date_to?: string | null; error?: string;
-  kw_count?: number; new_keywords?: string[]; new_pages?: string[];
+  kw_count?: number; page_count?: number; new_keywords?: string[]; new_pages?: string[];
 }
 
 /** Shown at the top of the page after uploading files: how much data arrived, by source and type. */
@@ -16,8 +17,7 @@ export default function UploadSummary({ results, running, skipped = [], onClose 
   const failed = results.filter((r) => r.error);
   const totalRows = ok.reduce((s, r) => s + (r.row_count || 0), 0);
   const totalKws = ok.reduce((s, r) => s + (r.kw_count || 0), 0);
-  const newKws = [...new Set(ok.flatMap((r) => r.new_keywords || []))];
-  const newPages = [...new Set(ok.flatMap((r) => r.new_pages || []))];
+  const totals = batchTotals(ok);
   const groups = new Map<string, { source: string; type: string; files: number; rows: number; from: string | null; to: string | null }>();
   for (const r of ok) {
     const k = `${r.source || "לא זוהה"}|${r.data_type || "—"}`;
@@ -63,14 +63,9 @@ export default function UploadSummary({ results, running, skipped = [], onClose 
       )}
 
       {!busy && ok.length > 0 && (
-        <div className={`mt-2 text-sm rounded-lg px-3 py-2 ${newKws.length || newPages.length ? "bg-violet-50 border border-violet-200 text-violet-900" : "bg-slate-50 text-slate-600"}`}>
-          {newKws.length || newPages.length ? (
-            <>
-              <b>מה חדש:</b> {newKws.length > 0 && <><b>{newKws.length}</b> מילות מפתח חדשות שלא היו קודם במערכת</>}{newKws.length > 0 && newPages.length > 0 && " · "}{newPages.length > 0 && <><b>{newPages.length}</b> דפים חדשים</>}.
-              {newKws.length > 0 && <> הן מסומנות בסגול בלשונית ביטויי יעד.</>}
-              {newKws.length > 0 && <div className="text-xs mt-1">{newKws.slice(0, 80).join(", ")}{newKws.length > 80 ? ` ועוד ${newKws.length - 80}` : ""}</div>}
-            </>
-          ) : "אין מילות מפתח או דפים חדשים בקבצים האלה. כל הנתונים כבר היו במערכת."}
+        <div className="mt-2">
+          <BatchBreakdown t={totals} title="מה חדש בקבצים שהעלית" />
+          {totals.newKws.length > 0 && <div className="text-xs text-violet-700 mt-1">המילים החדשות מסומנות בסגול בהיר בלשונית ביטויי יעד (אחרי לחיצה על "עדכן").</div>}
         </div>
       )}
       {failed.length > 0 && (
@@ -89,7 +84,7 @@ export default function UploadSummary({ results, running, skipped = [], onClose 
             <li key={i} className="py-1 flex flex-wrap gap-x-2">
               <span className="font-medium text-slate-800">{r.file}</span>
               {r.error ? <span className="text-rose-600">נכשל: {r.error}</span>
-                : <span>{r.source} · {r.data_type || "—"} · {(r.row_count || 0).toLocaleString()} שורות{r.kw_count ? ` · ${r.kw_count} מילות מפתח` : ""}{r.new_keywords?.length ? ` (${r.new_keywords.length} חדשות)` : ""}{r.date_from ? ` · ${r.date_from} – ${r.date_to}` : ""}</span>}
+                : <span>{r.source} · {r.data_type || "—"} · {(r.row_count || 0).toLocaleString()} שורות{r.kw_count ? ` · ${r.kw_count} מילות מפתח` : ""}{r.page_count ? ` · ${r.page_count} דפים` : ""}{r.kw_count ? ` (${r.new_keywords?.length || 0} חדשות)` : ""}{r.page_count ? ` (${r.new_pages?.length || 0} דפים חדשים)` : ""}{r.date_from ? ` · ${r.date_from} – ${r.date_to}` : ""}</span>}
             </li>
           ))}
         </ul>

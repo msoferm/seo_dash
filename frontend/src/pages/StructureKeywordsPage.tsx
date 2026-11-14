@@ -160,6 +160,13 @@ export default function StructureKeywordsPage() {
   const invalidateKwLists = () => { for (const k of ["excluded-kws", "kw-seen"]) qc.invalidateQueries({ queryKey: [k, cid] }); };
   const exclude = useMutation({ mutationFn: (term: string) => api.excludeKeywords(cid, [term]), onSuccess: invalidateKwLists });
   const restore = useMutation({ mutationFn: (id: number) => api.restoreExcludedKeyword(id), onSuccess: invalidateKwLists });
+  // Bulk: mark many keywords and remove them at once (reversible); restore many at once.
+  const [bulk, setBulk] = useState<Set<string>>(new Set());
+  const setBulkOne = (t: string, v: boolean) => setBulk((b) => { const n = new Set(b); if (v) n.add(t); else n.delete(t); return n; });
+  const setBulkMany = (ts: string[], v: boolean) => setBulk((b) => { const n = new Set(b); for (const t of ts) { if (v) n.add(t); else n.delete(t); } return n; });
+  const excludeMany = useMutation({ mutationFn: (terms: string[]) => api.excludeKeywords(cid, terms), onSuccess: () => { setBulk(new Set()); invalidateKwLists(); } });
+  const [exChecked, setExChecked] = useState<Set<number>>(new Set());
+  const restoreMany = useMutation({ mutationFn: (ids: number[]) => api.restoreExcludedKeywords(ids), onSuccess: () => { setExChecked(new Set()); invalidateKwLists(); } });
   const ack = useMutation({ mutationFn: () => api.acknowledgeNewKeywords(cid), onSuccess: invalidateKwLists });
   const excludedSet = useMemo(() => new Set((excluded || []).map((e) => e.keyword.trim().toLowerCase())), [excluded]);
   const isExcluded = (t: string) => excludedSet.has(t.trim().toLowerCase());
@@ -455,6 +462,7 @@ export default function StructureKeywordsPage() {
         {decHeader}
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="font-medium text-slate-900 flex items-center gap-2 flex-wrap">
+            {!copy && <input type="checkbox" className="h-4 w-4 accent-rose-600" title="סמן להסרה מרובה" checked={bulk.has(term)} onChange={(e) => setBulkOne(term, e.target.checked)} />}
             {term}
             {fresh && <span className="badge bg-violet-200 text-violet-800 inline-flex items-center gap-1"><Sparkles size={11} /> חדשה</span>}
             {cannibal && <span className="badge bg-rose-50 text-rose-600 inline-flex items-center gap-1"><AlertTriangle size={11} /> {pgs.length} עמודים</span>}
@@ -645,7 +653,14 @@ export default function StructureKeywordsPage() {
 
           <div className="card">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-              <h3 className="font-semibold text-slate-800 text-sm">ביטויים שממתינים להגדרת עמוד יעד</h3>
+              <div className="flex items-center gap-3 flex-wrap">
+                <h3 className="font-semibold text-slate-800 text-sm">ביטויים שממתינים להגדרת עמוד יעד</h3>
+                {pendingEntries.length > 0 && (
+                  <label className="text-xs text-slate-500 inline-flex items-center gap-1 cursor-pointer" title="מסמן את כל הביטויים שמוצגים כרגע (אחרי חיפוש וסינון)">
+                    <input type="checkbox" className="h-4 w-4 accent-rose-600" checked={pendingEntries.every((e) => bulk.has(e.term))} onChange={(ev) => setBulkMany(pendingEntries.map((e) => e.term), ev.target.checked)} /> סמן את כל המוצגים ({pendingEntries.length})
+                  </label>
+                )}
+              </div>
               <div className="flex items-center gap-2 flex-wrap">
                 <label className="text-xs text-slate-500 inline-flex items-center gap-1 cursor-pointer">
                   <input type="checkbox" className="h-4 w-4 accent-brand-600" checked={onlyCannibal} onChange={(e) => setOnlyCannibal(e.target.checked)} /> רק קניבליזציה
@@ -679,7 +694,29 @@ export default function StructureKeywordsPage() {
                 <h3 className="font-semibold flex items-center gap-2 text-slate-800"><FolderCheck size={18} className="text-emerald-600" /> הוגדר עמוד <span className="text-xs font-normal text-slate-400">({definedEntries.length})</span></h3>
                 {definedOpen ? <ChevronUp size={18} className="text-slate-400" /> : <ChevronDown size={18} className="text-slate-400" />}
               </button>
-              {(definedOpen || kwActive || urlActive || !!selection) &&<div className="space-y-3 mt-3">{definedEntries.map((e) => renderCard(e))}</div>}
+              {(definedOpen || kwActive || urlActive || !!selection) && (
+                <>
+                  <label className="mt-2 text-xs text-slate-500 inline-flex items-center gap-1 cursor-pointer">
+                    <input type="checkbox" className="h-4 w-4 accent-rose-600" checked={definedEntries.every((e) => bulk.has(e.term))} onChange={(ev) => setBulkMany(definedEntries.map((e) => e.term), ev.target.checked)} /> סמן את כל המוצגים בתיקייה ({definedEntries.length})
+                  </label>
+                  <div className="space-y-3 mt-3">{definedEntries.map((e) => renderCard(e))}</div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Bulk action bar: shown while keywords are marked */}
+          {bulk.size > 0 && (
+            <div className="sticky bottom-3 z-30 mt-4 mx-auto max-w-xl rounded-xl border border-rose-200 bg-white shadow-lg px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap text-sm">
+              <span><b>{bulk.size}</b> מילים מסומנות</span>
+              <div className="flex items-center gap-2">
+                <button className="text-xs text-slate-500 hover:underline" onClick={() => setBulk(new Set())}>נקה סימון</button>
+                <button className="btn-secondary text-xs py-1 px-2.5 text-rose-700 border-rose-200 hover:bg-rose-50" disabled={excludeMany.isPending}
+                  onClick={() => { if (confirm(`להסיר ${bulk.size} מילים מהרשימה ומהניתוח?\nהן יעברו לתיקייה "מילים שהוסרו" ואפשר להחזיר אותן משם.`)) excludeMany.mutate([...bulk]); }}>
+                  {excludeMany.isPending ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />} הסר {bulk.size} מסומנות
+                </button>
+              </div>
+              {excludeMany.isError && <div className="w-full text-xs text-rose-600">{(excludeMany.error as Error).message}</div>}
             </div>
           )}
 
@@ -691,9 +728,23 @@ export default function StructureKeywordsPage() {
                 {excludedOpen ? <ChevronUp size={18} className="text-slate-400" /> : <ChevronDown size={18} className="text-slate-400" />}
               </button>
               {excludedOpen && (
+                <div className="mt-2 flex items-center gap-3 text-xs flex-wrap">
+                  <label className="inline-flex items-center gap-1 cursor-pointer text-slate-600">
+                    <input type="checkbox" className="h-3.5 w-3.5 accent-brand-600" checked={excluded!.every((e) => exChecked.has(e.id))} onChange={(ev) => setExChecked(ev.target.checked ? new Set(excluded!.map((e) => e.id)) : new Set())} /> סמן הכל
+                  </label>
+                  {exChecked.size > 0 && (
+                    <button className="btn-secondary text-xs py-0.5 px-2" disabled={restoreMany.isPending} onClick={() => restoreMany.mutate([...exChecked])}>
+                      {restoreMany.isPending ? <Loader2 size={12} className="animate-spin" /> : <RotateCcw size={12} />} החזר {exChecked.size} מסומנות
+                    </button>
+                  )}
+                  {restoreMany.isError && <span className="text-rose-600">{(restoreMany.error as Error).message}</span>}
+                </div>
+              )}
+              {excludedOpen && (
                 <ul className="mt-2 flex flex-wrap gap-1.5">
                   {excluded!.map((e) => (
-                    <li key={e.id} className="text-xs bg-slate-100 rounded-full pr-2.5 pl-1 py-0.5 inline-flex items-center gap-1">
+                    <li key={e.id} className={`text-xs rounded-full pr-1.5 pl-1 py-0.5 inline-flex items-center gap-1 ${exChecked.has(e.id) ? "bg-brand-100" : "bg-slate-100"}`}>
+                      <input type="checkbox" className="h-3.5 w-3.5 accent-brand-600" checked={exChecked.has(e.id)} onChange={(ev) => setExChecked((c) => { const n = new Set(c); if (ev.target.checked) n.add(e.id); else n.delete(e.id); return n; })} />
                       {e.keyword}
                       <button className="text-brand-600 hover:text-brand-800 inline-flex items-center gap-0.5 rounded-full px-1" title="החזר לרשימה" disabled={restore.isPending} onClick={() => restore.mutate(e.id)}><RotateCcw size={11} /> החזר</button>
                     </li>
