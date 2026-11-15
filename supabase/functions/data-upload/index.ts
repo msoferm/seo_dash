@@ -6,7 +6,7 @@
  * detection), storage_path (the original file in the "uploads" bucket).
  * Also reports what is NEW in the file: keywords never seen before for this client (they are
  * registered in kw_seen as unacknowledged → shown in light purple in the structure tab) and pages.
- * rev: 2026-11-14a
+ * rev: 2026-11-15a
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { requireTeamMember } from "../_shared/supabase.ts";
@@ -110,11 +110,15 @@ Deno.serve(async (req) => {
     }
     let newKeywords: string[] = [];
     if (fileKws.length) {
-      const seenRows = await loadAll<{ keyword: string }>(() => sb.from("kw_seen").select("keyword").eq("client_id", client_id).order("keyword"), "מילות מפתח מוכרות");
+      // "New" = never seen before, OR seen but not yet reviewed by the team (still light purple in the
+      // structure tab) — so this count always matches the purple keywords there.
+      const seenRows = await loadAll<{ keyword: string; acknowledged_at: string | null }>(() => sb.from("kw_seen").select("keyword, acknowledged_at").eq("client_id", client_id).order("keyword"), "מילות מפתח מוכרות");
       const seen = new Set(seenRows.map((d) => d.keyword.toLowerCase()));
-      newKeywords = fileKws.filter((k) => !seen.has(k.toLowerCase()));
-      for (let i = 0; i < newKeywords.length; i += 500) {
-        const { error } = await sb.from("kw_seen").upsert(newKeywords.slice(i, i + 500).map((k) => ({ client_id, keyword: k.toLowerCase() })), { onConflict: "client_id,keyword", ignoreDuplicates: true });
+      const unreviewed = new Set(seenRows.filter((d) => !d.acknowledged_at).map((d) => d.keyword.toLowerCase()));
+      const neverSeen = fileKws.filter((k) => !seen.has(k.toLowerCase()));
+      newKeywords = fileKws.filter((k) => !seen.has(k.toLowerCase()) || unreviewed.has(k.toLowerCase()));
+      for (let i = 0; i < neverSeen.length; i += 500) {
+        const { error } = await sb.from("kw_seen").upsert(neverSeen.slice(i, i + 500).map((k) => ({ client_id, keyword: k.toLowerCase() })), { onConflict: "client_id,keyword", ignoreDuplicates: true });
         if (error) throw new Error(`רישום מילים חדשות נכשל: ${error.message}`);
       }
     }

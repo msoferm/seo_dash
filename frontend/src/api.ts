@@ -2032,3 +2032,34 @@ export async function getLatestSiteScan(clientId: number): Promise<SiteScan | nu
   if (error) throw error;
   return data as SiteScan | null;
 }
+
+// ===== Keyword classification before the full structure analysis =====
+export interface SkipKeyword { id: number; keyword: string; reason: "low_impr" | "irrelevant"; impressions: number | null; note: string | null; created_at: string }
+/** AI: which of these keywords are irrelevant to the client's business (max 400 per call). */
+export async function classifyKeywords(clientId: number, keywords: { term: string; impressions: number }[]): Promise<{ irrelevant: { term: string; reason: string }[] }> {
+  return await invokeFn("keyword-classify", { client_id: clientId, keywords });
+}
+export async function listSkipKeywords(clientId: number): Promise<SkipKeyword[]> {
+  const out: SkipKeyword[] = [];
+  for (let off = 0; off < 100000; off += 1000) {
+    const { data, error } = await supabase.from("analysis_skip_keywords").select("id, keyword, reason, impressions, note, created_at").eq("client_id", clientId).order("impressions", { ascending: false, nullsFirst: false }).range(off, off + 999);
+    if (error) throw error;
+    out.push(...((data || []) as SkipKeyword[]));
+    if (!data || data.length < 1000) break;
+  }
+  return out;
+}
+export async function addSkipKeywords(clientId: number, rows: { keyword: string; reason: "low_impr" | "irrelevant"; impressions: number | null; note?: string | null }[]): Promise<void> {
+  for (let i = 0; i < rows.length; i += 500) {
+    const { error } = await supabase.from("analysis_skip_keywords").upsert(
+      rows.slice(i, i + 500).map((r) => ({ client_id: clientId, keyword: r.keyword.trim().toLowerCase(), reason: r.reason, impressions: r.impressions, note: r.note || null })),
+      { onConflict: "client_id,keyword" });
+    if (error) throw error;
+  }
+}
+export async function removeSkipKeywords(ids: number[]): Promise<void> {
+  for (let i = 0; i < ids.length; i += 200) {
+    const { error } = await supabase.from("analysis_skip_keywords").delete().in("id", ids.slice(i, i + 200));
+    if (error) throw error;
+  }
+}

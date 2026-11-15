@@ -11,6 +11,7 @@ import DataSourceBanner from "../components/DataSourceBanner";
 import Spinner from "../components/Spinner";
 import { PageLinkContext, pathKey } from "../components/RichText";
 import StructureAiPlan, { type Selection } from "../components/StructureAiPlan";
+import KeywordClassifier, { SkippedKeywordsTable, useSkipKeywords } from "../components/KeywordClassifier";
 import { decisionColor, SELECTED_COLOR } from "../lib/decisionColors";
 
 function fmt(d: Date): string {
@@ -173,6 +174,8 @@ export default function StructureKeywordsPage() {
   const unackedSet = useMemo(() => new Set((seen || []).filter((s) => !s.acknowledged_at).map((s) => s.keyword)), [seen]);
   const isNewKw = (t: string) => unackedSet.has(t.trim().toLowerCase());
   const fileByLower = useMemo(() => new Map((fileKws || []).map((f) => [f.term.toLowerCase(), f])), [fileKws]);
+  const { data: skipKws } = useSkipKeywords(cid);
+  const skipByLower = useMemo(() => new Map((skipKws || []).map((s) => [s.keyword, s])), [skipKws]);
   const { data: posts } = useQuery({ queryKey: ["blog-posts", cid], queryFn: () => api.listBlogPosts(cid), enabled: !!cid });
   const invalidateTargets = () => qc.invalidateQueries({ queryKey: ["kw-targets", cid] });
   const delTarget = useMutation({ mutationFn: (id: number) => api.deleteKeywordTarget(id), onSuccess: invalidateTargets });
@@ -300,6 +303,17 @@ export default function StructureKeywordsPage() {
       qc.invalidateQueries({ queryKey: ["kw-seen", cid] });
     })().catch(() => { registering.current = false; });
   }, [rows, fileKws, seen, liveLower, cid, qc]);
+  const classifyInput = useMemo(() => {
+    const m = new Map<string, { term: string; impressions: number }>();
+    for (const [t, ps] of fullByTerm) {
+      const low = t.trim().toLowerCase();
+      if (excludedSet.has(low)) continue;
+      const live = ps.reduce((n, r) => n + r.impressions, 0);
+      m.set(low, { term: t, impressions: Math.max(live, fileByLower.get(low)?.impressions || 0) });
+    }
+    for (const f of fileOnly) { const low = f.term.toLowerCase(); if (!m.has(low)) m.set(low, { term: f.term, impressions: f.impressions || 0 }); }
+    return [...m.values()];
+  }, [fullByTerm, fileOnly, excludedSet, fileByLower]);
   const newCount = useMemo(() => {
     let n = 0;
     for (const t of liveLower) if (unackedSet.has(t) && !excludedSet.has(t)) n++;
@@ -465,6 +479,7 @@ export default function StructureKeywordsPage() {
             {!copy && <input type="checkbox" className="h-4 w-4 accent-rose-600" title="סמן להסרה מרובה" checked={bulk.has(term)} onChange={(e) => setBulkOne(term, e.target.checked)} />}
             {term}
             {fresh && <span className="badge bg-violet-200 text-violet-800 inline-flex items-center gap-1"><Sparkles size={11} /> חדשה</span>}
+            {skipByLower.has(term.trim().toLowerCase()) && <span className="badge bg-slate-100 text-slate-500" title="סומנה בסיווג המילים ולא תיכנס לניתוח הכולל">לא בניתוח · {skipByLower.get(term.trim().toLowerCase())!.reason === "low_impr" ? "מעט חשיפות" : "לא רלוונטית"}</span>}
             {cannibal && <span className="badge bg-rose-50 text-rose-600 inline-flex items-center gap-1"><AlertTriangle size={11} /> {pgs.length} עמודים</span>}
             {pgs.length === 0 && written.length > 0 && <span className="badge bg-violet-50 text-violet-600">נכתב עמוד חדש</span>}
             {pgs.length === 0 && file && <span className="badge bg-sky-50 text-sky-700 inline-flex items-center gap-1"><FileSpreadsheet size={11} /> רק מקובץ שהועלה</span>}
@@ -547,6 +562,9 @@ export default function StructureKeywordsPage() {
       )}
 
       {/* One AI tool: combined analysis (site map + recommendations) and chat, in sync. Page paths in AI text link to the page by title. */}
+      {/* Step before the full analysis: keep low-impression / irrelevant keywords out of it */}
+      <KeywordClassifier cid={cid} keywords={classifyInput} />
+
       <PageLinkContext.Provider value={pageLinks}>
       <StructureAiPlan cid={cid} from={from} to={to} decisions={decisions || []} selection={selection} onSelect={setSelection}
         pageOptions={urlOptions.map((o) => ({ url: o.url, label: o.label }))}
@@ -719,6 +737,8 @@ export default function StructureKeywordsPage() {
               {excludeMany.isError && <div className="w-full text-xs text-rose-600">{(excludeMany.error as Error).message}</div>}
             </div>
           )}
+
+          <SkippedKeywordsTable cid={cid} />
 
           {/* Keywords removed as irrelevant — hidden from the list and the AI analysis, restorable */}
           {(excluded?.length || 0) > 0 && (

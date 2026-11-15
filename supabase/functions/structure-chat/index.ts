@@ -13,7 +13,7 @@
  * uploaded files (no page data), minus keywords the team removed (excluded_keywords).
  * Big hubs are analysed in parts ("H1.0", "H1.1" … CHILDREN_PER_PART children each) so every request
  * stays well under the edge-function time limit.
- * rev: 2026-11-13a
+ * rev: 2026-11-15a
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { FRAMEWORK } from "../_shared/intent_framework.ts";
@@ -111,11 +111,13 @@ Deno.serve(async (req) => {
       sb.from("pages").select("url, title, h1, meta_description, content_text, text_scanned_at").eq("client_id", client_id).not("last_full_crawl", "is", null),
       sb.from("kw_written").select("keyword, written_url").eq("client_id", client_id),
     ]);
-    const [{ data: excludedRows }, { data: fileKwRows }] = await Promise.all([
+    const [{ data: excludedRows }, { data: fileKwRows }, { data: skipRows }] = await Promise.all([
       sb.from("excluded_keywords").select("keyword").eq("client_id", client_id),
       sb.rpc("uploaded_keywords", { p_client_id: client_id }),
+      sb.from("analysis_skip_keywords").select("keyword").eq("client_id", client_id),
     ]);
-    const excluded = new Set((excludedRows || []).map((e: any) => String(e.keyword).trim().toLowerCase()));
+    // Removed keywords + keywords the team kept out of the analysis (low impressions / irrelevant).
+    const excluded = new Set([...(excludedRows || []), ...(skipRows || [])].map((e: any) => String(e.keyword).trim().toLowerCase()));
     for (let i = rows.length - 1; i >= 0; i--) if (excluded.has(rows[i].term.trim().toLowerCase())) rows.splice(i, 1);
     const { data: decisions } = await sb.from("structure_decisions").select("title, keywords, note, rec_key").eq("client_id", client_id).order("created_at");
     const { data: analysisRow } = await sb.from("structure_ai_analysis").select("hierarchy, recs, created_at").eq("client_id", client_id).maybeSingle();

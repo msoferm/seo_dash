@@ -41,7 +41,7 @@ export function BatchBreakdown({ t, title, compact }: { t: BatchTotals; title?: 
       {title && <div className="font-semibold flex items-center gap-1.5">{hasNew && <Sparkles size={compact ? 13 : 15} className="text-violet-600" />}{title}</div>}
       <div><b>מה הגיע:</b> {t.kwTotal.toLocaleString()} מילות מפתח · {t.pagesTotal.toLocaleString()} דפים · {t.files} {t.files === 1 ? "קובץ" : "קבצים"}{t.period ? ` · תקופה: ${t.period}` : ""}{t.date ? ` · הועלה ${t.date}` : ""}</div>
       <div>
-        <b>מתוכן חדשות (לא הופיעו קודם במערכת):</b>{" "}
+        <b>מתוכן חדשות (עוד לא נבדקו · מסומנות בסגול בביטויי יעד):</b>{" "}
         <span className={t.newKws.length ? "font-semibold text-violet-800" : ""}>{t.newKws.length} מילות מפתח</span> ·{" "}
         <span className={t.newPages.length ? "font-semibold text-violet-800" : ""}>{t.newPages.length} דפים</span>
         {t.newKws.length > 0 && <button className="mr-2 text-violet-700 hover:underline inline-flex items-center gap-0.5" onClick={() => setOpenKw((o) => !o)}>{openKw ? <ChevronUp size={12} /> : <ChevronDown size={12} />} המילים</button>}
@@ -49,7 +49,7 @@ export function BatchBreakdown({ t, title, compact }: { t: BatchTotals; title?: 
       </div>
       {openKw && t.newKws.length > 0 && <div className="text-xs bg-white/70 rounded px-2 py-1"><b>מילות מפתח חדשות:</b> {t.newKws.slice(0, 300).join(", ")}{t.newKws.length > 300 ? ` ועוד ${t.newKws.length - 300}` : ""}</div>}
       {openPg && t.newPages.length > 0 && <div className="text-xs bg-white/70 rounded px-2 py-1" dir="rtl"><b>דפים חדשים:</b> {t.newPages.slice(0, 100).map(decodeUrl).join(" · ")}</div>}
-      <div className="text-slate-500"><b>כבר היו במערכת:</b> {knownKw.toLocaleString()} מילות מפתח · {knownPg.toLocaleString()} דפים</div>
+      <div className="text-slate-500"><b>כבר מוכרות ונבדקו:</b> {knownKw.toLocaleString()} מילות מפתח · {knownPg.toLocaleString()} דפים</div>
     </div>
   );
 }
