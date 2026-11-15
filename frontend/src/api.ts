@@ -1919,8 +1919,8 @@ export interface StructureAnalysis {
   debug?: { diag?: { part: string; error?: string; stop?: string; parsed?: number; sample?: string }[]; dropped?: number; done_units?: string[]; failed?: Record<string, string> } | null;
 }
 /** One stage of the combined analysis (map → hierarchy → recs per hub). */
-export async function runStructureStage(clientId: number, from: string, to: string, stage: "map" | "hierarchy" | "recs", hubId?: string): Promise<any> {
-  return await invokeFn("structure-chat", { client_id: clientId, from, to, action: "analyze", stage, hub_id: hubId });
+export async function runStructureStage(clientId: number, from: string, to: string, stage: "map" | "hierarchy" | "recs", hubId?: string, existing?: string[]): Promise<any> {
+  return await invokeFn("structure-chat", { client_id: clientId, from, to, action: "analyze", stage, hub_id: hubId, existing });
 }
 export interface StructureDecision {
   id: number; client_id: number; rec_key: string | null; rec_type: StructureRecType | null; title: string; explanation: string | null;

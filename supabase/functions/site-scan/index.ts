@@ -5,7 +5,9 @@
  * site blocks direct reads), and stores it on `pages` (content_text, text_scanned_at, scan_error).
  * Progress + per-page issues are written to `site_scans`; runs in the background, UI polls.
  * Read-only towards the site — it never changes anything there.
- * rev: 2026-11-12a
+ * Also records the page's elements (page_elements): downloadable files, H2/H3 headings, forms, videos,
+ * internal links — so the analysis knows e.g. that a "download" file already exists.
+ * rev: 2026-11-15a
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { requireTeamMember, serviceClient } from "../_shared/supabase.ts";
@@ -70,7 +72,31 @@ async function fromSitemap(domain: string): Promise<Cand[]> {
 }
 
 /** Live read of a page: title, meta, H1 and the main readable text (menus/footers removed). */
-async function readLive(url: string): Promise<{ title: string; meta: string; h1: string; text: string; noindex: boolean; finalUrl: string } | { error: string }> {
+type Elements = { files: { name: string; url: string }[]; headings: string[]; forms: number; videos: number; internal_links: number };
+const FILE_RE = /\.(pdf|xlsx?|docx?|pptx?|zip|csv|dwg)(\?|#|$)/i;
+/** Files, headings, forms, videos and internal links of a parsed document (call before stripping forms etc.). */
+// deno-lint-ignore no-explicit-any
+function elementsOf(doc: any, pageUrl: string): Elements {
+  let host = ""; try { host = new URL(pageUrl).host.replace(/^www\./, ""); } catch { /* */ }
+  const files = new Map<string, string>(); let internal = 0;
+  for (const a of doc.querySelectorAll("a[href]")) {
+    const href = (a.getAttribute("href") || "").trim();
+    let abs = ""; try { abs = new URL(href, pageUrl).toString(); } catch { continue; }
+    if (FILE_RE.test(abs)) {
+      let name = (a.textContent || "").replace(/\s+/g, " ").trim();
+      if (!name || name.length < 3) { try { name = decodeURIComponent(abs.split("/").pop() || ""); } catch { name = abs.split("/").pop() || ""; } }
+      if (!files.has(abs)) files.set(abs, name.slice(0, 120));
+    } else {
+      try { const u = new URL(abs); if (u.host.replace(/^www\./, "") === host && u.pathname !== new URL(pageUrl).pathname) internal++; } catch { /* */ }
+    }
+  }
+  const headings = [...doc.querySelectorAll("h2, h3")].map((h: any) => (h.tagName === "H3" ? "– " : "") + (h.textContent || "").replace(/\s+/g, " ").trim()).filter((t: string) => t.replace("– ", "").length > 1).slice(0, 40);
+  const forms = doc.querySelectorAll("form").length;
+  const videos = doc.querySelectorAll("video, iframe[src*='youtube'], iframe[src*='vimeo']").length;
+  return { files: [...files].map(([url, name]) => ({ name, url })).slice(0, 30), headings, forms, videos, internal_links: internal };
+}
+
+async function readLive(url: string): Promise<{ title: string; meta: string; h1: string; text: string; noindex: boolean; finalUrl: string; elements: Elements } | { error: string }> {
   let r: Response;
   try { r = await fetchWithTimeout(url); } catch (e) { return { error: (e as Error).name === "AbortError" ? "תם הזמן (20 שניות)" : `שגיאת רשת: ${(e as Error).message.slice(0, 80)}` }; }
   if (!r.ok) return { error: `האתר החזיר שגיאה ${r.status}` };
@@ -81,10 +107,17 @@ async function readLive(url: string): Promise<{ title: string; meta: string; h1:
   const meta = doc.querySelector('meta[name="description"]')?.getAttribute("content")?.trim() || "";
   const robots = doc.querySelector('meta[name="robots"]')?.getAttribute("content") || "";
   const h1 = doc.querySelector("h1")?.textContent?.replace(/\s+/g, " ").trim() || "";
+  // Elements of the content area only (no menu/footer links)
+  const elements = (() => {
+    const area = doc.querySelector("main") || doc.querySelector("article") || doc.querySelector(".entry-content") || doc.querySelector(".elementor") || doc.body;
+    const e = elementsOf(area, r.url || url);
+    e.forms = Math.max(0, e.forms - (doc.querySelectorAll("header form, footer form, nav form, aside form").length || 0));
+    return e;
+  })();
   doc.querySelectorAll("script, style, noscript, svg, iframe, header, footer, nav, aside, form").forEach((el) => el.remove());
   const main = doc.querySelector("main") || doc.querySelector("article") || doc.querySelector(".entry-content") || doc.querySelector(".elementor") || doc.body;
   const text = (main?.textContent || "").replace(/\s+/g, " ").trim();
-  return { title, meta, h1, text, noindex: /noindex/i.test(robots), finalUrl: r.url || url };
+  return { title, meta, h1, text, noindex: /noindex/i.test(robots), finalUrl: r.url || url, elements };
 }
 
 async function scan(sb: any, clientId: number, scanId: number) {
@@ -108,16 +141,18 @@ async function scan(sb: any, clientId: number, scanId: number) {
       const c = list[idx++];
       const live = await readLive(c.url);
       let title = c.title || "", meta = "", h1 = "", text = "", issue: string | null = null;
+      let elements: Elements | null = null;
       if ("error" in live) {
         issue = live.error;
       } else {
-        title = live.title || title; meta = live.meta; h1 = live.h1; text = live.text;
+        title = live.title || title; meta = live.meta; h1 = live.h1; text = live.text; elements = live.elements;
         if (live.noindex) issue = "העמוד מסומן noindex (גוגל לא אמור לאנדקס אותו)";
         else if (live.finalUrl.replace(/\/+$/, "") !== c.url.replace(/\/+$/, "")) issue = `מפנה לכתובת אחרת: ${decodeURIComponent(live.finalUrl).slice(0, 120)}`;
       }
       // Live text missing/too short (blocked or JS-rendered) → use the WordPress content if we have it.
       if (words(text) < 30 && c.wpHtml && words(stripTags(c.wpHtml)) >= 30) {
         text = stripTags(c.wpHtml);
+        try { const d = new DOMParser().parseFromString(`<body>${c.wpHtml}</body>`, "text/html"); if (d) { const w = elementsOf(d.body, c.url); if (!elements || (!elements.files.length && !elements.headings.length)) elements = w; } } catch { /* keep live elements */ }
         issue = issue ? `${issue} · נלקח התוכן מ-WordPress` : "קריאה ישירה החזירה מעט טקסט · נלקח התוכן מ-WordPress";
       }
       const good = words(text) >= 30;
@@ -125,7 +160,7 @@ async function scan(sb: any, clientId: number, scanId: number) {
       if (good) ok++; else failed++;
       await sb.from("pages").upsert({
         client_id: clientId, url: c.url, title: title.slice(0, 500) || null, meta_description: meta.slice(0, 500) || null, h1: h1.slice(0, 300) || null,
-        word_count: words(text), content_text: text.slice(0, TEXT_CAP) || null, text_scanned_at: now, scan_error: issue, last_crawled: now, last_full_crawl: now,
+        word_count: words(text), content_text: text.slice(0, TEXT_CAP) || null, text_scanned_at: now, scan_error: issue, page_elements: elements, last_crawled: now, last_full_crawl: now,
       }, { onConflict: "client_id,url" });
       results.push({ url: c.url, title, words: words(text), ok: good, issue });
       if (results.length % 5 === 0) await sb.from("site_scans").update({ pages_ok: ok, pages_failed: failed, pages: results }).eq("id", scanId);

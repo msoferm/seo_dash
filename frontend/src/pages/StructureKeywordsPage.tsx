@@ -303,6 +303,14 @@ export default function StructureKeywordsPage() {
       qc.invalidateQueries({ queryKey: ["kw-seen", cid] });
     })().catch(() => { registering.current = false; });
   }, [rows, fileKws, seen, liveLower, cid, qc]);
+  // Keywords Google already ranks each page for (for the site map: "מדורג היום על…")
+  const normPg = (u: string) => decodePath(u).replace(/\/+$/, "").toLowerCase();
+  const pageKwMap = useMemo(() => {
+    const m = new Map<string, { term: string; impressions: number; position: number }[]>();
+    for (const [t, ps] of fullByTerm) for (const r of ps) { const k = normPg(r.page); if (!m.has(k)) m.set(k, []); m.get(k)!.push({ term: t, impressions: r.impressions, position: r.position }); }
+    for (const l of m.values()) l.sort((a, b) => b.impressions - a.impressions);
+    return m;
+  }, [fullByTerm]);
   const classifyInput = useMemo(() => {
     const m = new Map<string, { term: string; impressions: number }>();
     for (const [t, ps] of fullByTerm) {
@@ -569,6 +577,7 @@ export default function StructureKeywordsPage() {
       <StructureAiPlan cid={cid} from={from} to={to} decisions={decisions || []} selection={selection} onSelect={setSelection}
         pageOptions={urlOptions.map((o) => ({ url: o.url, label: o.label }))}
         kwLines={(kws) => kws.map((k) => { const ps = fullByTerm.get(k) || []; const f = fileByLower.get(k.toLowerCase()); return ps.length ? `${k} | ${ps.reduce((n, r) => n + r.impressions, 0)} חשיפות | ${ps.slice(0, 5).map((r) => `${decodePath(r.page)} (מ' ${r.position}, ${r.impressions})`).join("; ")}` : `${k} | ${f ? `${f.impressions} חשיפות, מיקום ${f.position ?? "?"} (מקובץ שהועלה, בלי נתון עמוד)` : "אין דירוג"}`; })}
+        pageKws={(u) => pageKwMap.get(normPg(u)) || []}
         kwStats={(k) => { const ps = [...(fullByTerm.get(k) || [])].sort((x, y) => y.impressions - x.impressions); const f = fileByLower.get(k.toLowerCase()); const live = ps.reduce((n, r) => n + r.impressions, 0); return ps.length ? { impressions: Math.max(live, f?.impressions || 0), position: ps[0].position ?? null, page: ps[0].page, fromFile: false } : { impressions: f?.impressions || 0, position: f?.position ?? null, page: null, fromFile: !!f }; }}
         renderCards={(kws) => kws.map((k) => renderCard({ term: k, pgs: fullByTerm.get(k) || [], written: writtenByTerm.get(k) || [], file: fileByLower.get(k.toLowerCase()) }, true))} />
       </PageLinkContext.Provider>

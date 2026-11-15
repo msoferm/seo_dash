@@ -13,7 +13,7 @@
  * uploaded files (no page data), minus keywords the team removed (excluded_keywords).
  * Big hubs are analysed in parts ("H1.0", "H1.1" … CHILDREN_PER_PART children each) so every request
  * stays well under the edge-function time limit.
- * rev: 2026-11-15b
+ * rev: 2026-11-15c
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { FRAMEWORK } from "../_shared/intent_framework.ts";
@@ -108,7 +108,7 @@ Deno.serve(async (req) => {
       sb.from("keyword_targets").select("keyword, page_url, intent, status, notes").eq("client_id", client_id),
       sb.from("page_keywords").select("page_url, keyword").eq("client_id", client_id),
       sb.from("page_intent").select("page_url, intent_analysis, conclusions, quality_score, saved_summary, primary_keywords, secondary_keywords").eq("client_id", client_id),
-      sb.from("pages").select("url, title, h1, meta_description, content_text, text_scanned_at").eq("client_id", client_id).not("last_full_crawl", "is", null),
+      sb.from("pages").select("url, title, h1, meta_description, content_text, text_scanned_at, page_elements").eq("client_id", client_id).not("last_full_crawl", "is", null),
       sb.from("kw_written").select("keyword, written_url").eq("client_id", client_id),
     ]);
     const [{ data: excludedRows }, { data: fileKwRows }, { data: skipRows }] = await Promise.all([
@@ -209,6 +209,17 @@ Deno.serve(async (req) => {
     const withText = (crawled || []).filter((p: any) => p.content_text);
     const perPage = Math.max(400, Math.min(1500, Math.floor(60000 / Math.max(1, withText.length))));
     const textLines = withText.map((p: any) => `${idOf(p.url)}: ${String(p.content_text).slice(0, perPage)}${p.content_text.length > perPage ? "…" : ""}`);
+    const elemText = (p: any) => {
+      const e = p?.page_elements; if (!e) return "";
+      const bits: string[] = [];
+      if (e.files?.length) bits.push(`קבצים להורדה: ${e.files.map((x: any) => x.name).join(", ")}`);
+      if (e.forms) bits.push(`טפסים: ${e.forms}`);
+      if (e.videos) bits.push(`סרטונים: ${e.videos}`);
+      if (e.internal_links != null) bits.push(`קישורים פנימיים בתוכן: ${e.internal_links}`);
+      if (e.headings?.length) bits.push(`כותרות: ${e.headings.slice(0, 14).join(" / ")}`);
+      return bits.join(" | ");
+    };
+    const elemLines = (crawled || []).filter((p: any) => p.page_elements).map((p: any) => `${idOf(p.url)}: ${elemText(p)}`);
     const writtenLines = (written || []).map((w: any) => `${w.keyword}${w.written_url ? ` → ${decodePath(w.written_url)}` : ""}`);
 
     const snapshot = [
@@ -225,6 +236,8 @@ Deno.serve(async (req) => {
       `\n=== מילים שסומנו "נכתב" (לשונית "מילים ללא עמוד") ===`, ...(writtenLines.length ? writtenLines : ["אין"]),
       `\n=== תוכן העמודים (${scanDate ? `מסריקת דפי האתר מ-${String(scanDate).slice(0, 10)}` : "לא בוצעה סריקת טקסטים — יש רק title/H1"}) ===`,
       ...(textLines.length ? textLines : ["אין טקסט שמור"]),
+      `\n=== מה יש בכל עמוד מעבר לטקסט (קבצים להורדה, טפסים, סרטונים, קישורים, כותרות H2/H3 — מהסריקה) ===`,
+      ...(elemLines.length ? elemLines : ["לא נאסף (צריך להריץ סריקת דפי אתר מחדש)"]),
       // The chat sees the latest combined analysis so both stay in sync (not used by the analysis stages themselves).
       ...(!analyze && analysisRow ? [
         `\n=== הניתוח הכולל האחרון (${String(analysisRow.created_at || "").slice(0, 10)}) — מפת האתר ===`,
@@ -247,6 +260,7 @@ Deno.serve(async (req) => {
           "כשאתה ממליץ — נמק (חשיפות, מיקום, איזה עמוד חזק יותר, כוונה), ציין עמודים תמיד לפי הנתיב או ה-title שלהם — לעולם אל תכתוב למשתמש מזהים כמו P8 (הם קיצור פנימי בלבד ואינם מוכרים לו), והבחן בין עובדה מהנתונים לבין הערכה שלך. " +
           "ענה בעברית, ממוקד וברור. אתה רק מייעץ — אינך משנה דבר באתר או במערכת.\n" +
           "עיצוב התשובה (חובה, כדי שיהיה קל לקרוא): כותרות קצרות עם ##, רשימות עם -, **הדגשה** למסקנות ולמספרים החשובים, שורה ריקה בין חלקים, וטבלת מרקדאון (| עמודה | עמודה |) כשמשווים כמה עמודים או מילים. " +
+          "לפני שאתה ממליץ להוסיף משהו לעמוד (קובץ להורדה, טבלה, טופס, סרטון, פרק) — בדוק בתוכן העמוד וב'מה יש בכל עמוד' שהוא באמת חסר; אם התוכן שלפניך הוא רק קטע — אל תקבע שמשהו חסר, כתוב 'לבדוק אם קיים'.\n" +
           "שפה פשוטה (חובה): בטקסט למשתמש אל תשתמש בקיצורים של הנתונים — כתוב '192 חשיפות', 'מיקום ממוצע 3.2', '5 קליקים' (לא ח192 / מ3.2 / ק5), ואל תכתוב מזהים פנימיים (P8, C4, H1 כמזהה עמוד אב) — כתוב את שם הקבוצה או את נתיב העמוד. " +
           "פתח כל המלצה בפעולה ברורה במילים פשוטות, למשל: 'צריך ליצור עמוד חדש בשם…', 'לחזק את העמוד הקיים …', 'להעביר את המילה … לעמוד …', 'לאחד את שני העמודים ולהפנות (301) את … ל…', 'להוסיף קישור פנימי מ… ל…'. בלי ז'רגון מיותר; מונח מקצועי — הסבר אותו בכמה מילים.\n" +
           "כשאתה מזכיר עמוד — כתוב את הנתיב שלו (למשל /matrix/זיווד-לרכב-מסחרי-קטן/) והמערכת תהפוך אותו לקישור. כשאתה ממליץ — הפרד בין 'מה הנתונים מראים', 'השיקולים' ו'ההמלצה'.\n\n" +
@@ -381,6 +395,7 @@ Deno.serve(async (req) => {
         const ask =
           `שלב 1 — מיפוי מלא. סווג את כל ${listed.length} מילות המפתח שבנתונים לקבוצות לפי כוונת משתמש. כל מילה חייבת להופיע בדיוק בקבוצה אחת — אל תדלג על אף מילה. ` +
           "קבוצה = מילים שמשתמש שמחפש אותן מצפה לאותה תשובה/אותו עמוד (אותו צורך, אותו מוצר/שירות, אותו שלב במסע). מילים כלליות (גג) וממוקדות (למשל לפי גודל/דגם) — בקבוצות נפרדות. " +
+          'מילים שלא רלוונטיות לעסק בכלל (שירות/מוצר שהעסק לא מציע, מותג אחר, חיפוש לא קשור) — שים בקבוצה מיוחדת עם id "C_IRR" ושם "לא רלוונטיות לעסק", ולא בקבוצות האחרות. בספק — המילה רלוונטית. ' +
           'החזר JSON בלבד: {"clusters":[{"id":"C1","name":"<שם קצר לקבוצה>","intent":"<משפט אחד: מי מחפש ומה הוא רוצה>","stage":"מידע|השוואה|רכישה|ניווט","keywords":["<מילה בדיוק כפי שהיא בנתונים>"]}]}';
         const resp = await callWithRetry(ask, 14000);
         const parsed = parseObj(textOf(resp), "clusters");
@@ -388,7 +403,8 @@ Deno.serve(async (req) => {
         const clusters = parsed.map((c: any, i: number) => {
           const keywords = [...new Set((c.keywords || []).map(realKw).filter((k: string | null) => k && !used.has(k)))] as string[];
           keywords.forEach((k) => used.add(k));
-          return { id: String(c.id || `C${i + 1}`), name: String(c.name || ""), intent: String(c.intent || ""), stage: String(c.stage || ""), keywords };
+          const irr = String(c.id || "") === "C_IRR";
+          return { id: String(c.id || `C${i + 1}`), name: irr ? "לא רלוונטיות לעסק" : String(c.name || ""), intent: String(c.intent || ""), stage: String(c.stage || ""), keywords };
         }).filter((c: any) => c.keywords.length);
         const missing = listed.filter((k) => !used.has(k));
         if (missing.length) clusters.push({ id: "C_OTHER", name: "לא סווגו", intent: "מילים שה-AI לא שייך לקבוצה — כדאי לבדוק ידנית", stage: "", keywords: missing });
@@ -408,7 +424,7 @@ Deno.serve(async (req) => {
           "לכל קבוצה קבע לאיזה עמוד היא שייכת — עמוד קיים (לפי מזהה) או עמוד חדש. כל קבוצה חייבת להופיע פעם אחת במפה. " +
           "כשיש יותר מדרך סבירה אחת (למשל: להשתמש בעמוד קיים חזק כעמוד אב מול לפתוח עמוד אב חדש וממוקד) — פרט את החלופות עם יתרונות וחסרונות וסמן את המומלצת. " +
           "שקול: מילים שכבר מדורגות הן נכס (סיכון בהזזה), עומק קליקים, קישוריות פנימית, וערך עסקי.\n\n" +
-          `קבוצות הכוונה:\n${clusters.map(clusterText).join("\n")}\n\n` +
+          `קבוצות הכוונה:\n${clusters.filter((c) => c.id !== "C_IRR").map(clusterText).join("\n")}\n\n` +
           'החזר JSON בלבד: {"hubs":[{"id":"H1","name":"<שם עמוד האב>","page":"<מזהה עמוד קיים או new>","new_title":"<רק אם new>","clusters":["C1"],"why":"<למה זה עמוד האב — בקצרה, עם נתונים>",' +
           '"children":[{"name":"<שם עמוד הבן>","page":"<מזהה או new>","new_title":"<רק אם new>","clusters":["C2"],"why":"<למה>"}],' +
           '"alternatives":[{"option":"<חלופה>","pros":"<יתרונות>","cons":"<חסרונות>","recommended":true}]}],"notes":"<הערות כלליות על המבנה, במרקדאון קצר>"}';
@@ -449,18 +465,35 @@ Deno.serve(async (req) => {
           scope = `המלצות ברמת האתר כולו, על בסיס מפת האתר:\n${hubs.map((h) => `- ${h.name} → ${pageRef(h.page_url, h.new_title)}; בנים: ${h.children.map((c: any) => `${c.name} → ${pageRef(c.page_url, c.new_title)}`).join(", ") || "—"}`).join("\n")}\nהערות מבנה: ${cur?.hierarchy?.notes || "—"}\n` +
             "התמקד במה שלא שייך לעמוד אב אחד: קישוריות פנימית בין עמודי האב והבנים, תפריט וניווט, עמודים חלשים/כפולים לאיחוד או להפניה, ועמודים שאינם במפה. עד 6 המלצות, המשמעותיות ביותר.";
         }
+        // The pages this unit is about: their full text + elements, so recommendations match what is really on them.
+        const scopeKws = new Set<string>();
+        const scopePages = new Set<string>();
+        if (hub) {
+          const kids = part == null ? hub.children : hub.children.slice(part * CHILDREN_PER_PART, (part + 1) * CHILDREN_PER_PART);
+          const ids = [...((part == null || part === 0) ? hub.clusters : []), ...kids.flatMap((c: any) => c.clusters)];
+          for (const c of clusters.filter((c) => ids.includes(c.id))) for (const k of c.keywords) scopeKws.add(k);
+          for (const u of [hub.page_url, ...kids.map((c: any) => c.page_url)]) if (u) scopePages.add(norm(u));
+          for (const k of scopeKws) { const a = byKw.get(k); if (a?.pages[0]) scopePages.add(norm(a.pages[0].page)); }
+        }
+        const fullPages = [...scopePages].slice(0, 8).map((k) => crawlByUrl.get(k)).filter(Boolean)
+          .map((p: any) => `--- ${idOf(p.url)} ${decodePath(p.url)} ---\n${elemText(p) ? `[${elemText(p)}]\n` : ""}${String(p.content_text || "אין טקסט").slice(0, 5000)}`);
+        const existing: string[] = Array.isArray(body.existing) ? body.existing.slice(0, 80) : [];
         const ask =
+          (fullPages.length ? `תוכן מלא של העמודים הרלוונטיים (מהסריקה):\n${fullPages.join("\n\n")}\n\n` : "") +
+          (hub ? "המלץ רק על מילות המפתח של הקבוצות שלמטה (מילים של עמודי אב אחרים מטופלות בנפרד — אל תכלול אותן).\n" : "") +
+          (existing.length ? `המלצות שכבר נכתבו לעמודי האב — אל תחזור עליהן, רק מה שחוצה עמודי אב:\n${existing.map((t) => `- ${t}`).join("\n")}\n\n` : "") +
           "שלב 3 — המלצות. השווה את המבנה המומלץ למצב הקיים (איזה עמוד מדורג היום על כל מילה, החלטות יעד קיימות, תוכן העמודים) והמלץ מה לעשות בפועל. " +
           "כל מילה מופיעה בהמלצה אחת לכל היותר. אל תמליץ על מה שכבר מתקיים או שכבר אושר. היה תמציתי: עד 8 המלצות, ובכל שדה טקסט רק מה שחשוב להחלטה. " +
           "סוגים: same_intent (ריכוז מילים באותו עמוד), cannibalization (כמה עמודים מתחרים), relocate (מילה מדורגת שמתאימה יותר לעמוד אחר), unassigned (שיוך מילים בלי יעד), new_page (עמוד חדש), site_strategy (מבנה/קישוריות/איחוד).\n\n" +
           `${scope}\n\n` +
           'החזר JSON בלבד: {"recs":[{"type":"<אחד מהסוגים>","title":"<כותרת קצרה>","summary":"<משפט-שניים שמתחיל בפעולה בשפה פשוטה (\"צריך ליצור עמוד חדש…\" / \"לחזק את העמוד…\" / \"להעביר את…\") ואז למה, עם מספרי חשיפות ומיקום>",' +
-          '"considerations":{"facts":["<עובדה מהנתונים במילים מלאות, למשל: \"המילה X: 192 חשיפות, העמוד /a/ במיקום ממוצע 3.2\">"],"intent":"<מה כוונת המשתמש ולמה המילים שייכות יחד/לחוד>","options":[{"option":"<דרך פעולה>","pros":"<יתרונות>","cons":"<חסרונות>","chosen":true}],"risks":"<סיכונים ואיך לצמצם אותם>","why":"<למה בחרנו בדרך הזו>"},' +
+          '"considerations":{"facts":["<עובדה אחת קצרה במילים מלאות + מה היא אומרת, למשל: \"«כתב כמויות»: 192 חשיפות, העמוד /a/ במיקום 3.2 — כבר בעמוד הראשון בגוגל\">"],"intent":"<מה כוונת המשתמש ולמה המילים שייכות יחד/לחוד>","options":[{"option":"<דרך פעולה>","pros":"<יתרונות>","cons":"<חסרונות>","chosen":true}],"risks":"<סיכונים ואיך לצמצם אותם>","why":"<בשורה התחתונה, 1-2 משפטים פשוטים: מה עושים ולמה זו הדרך הנכונה>"},' +
           '"keywords":["<מילים מדויקות>"],"pages":["<מזהי עמודים>"],"actions":[{"keyword":"<מילה>","target":"<מזהה עמוד היעד או new>"}],"extra_steps":"<צעדים נוספים כרשימה במרקדאון>","new_page_title":"<אם יש עמוד חדש>","priority":"high|medium|low"}]}. ' +
           "בטקסט החופשי כתוב נתיבי עמודים (לא מזהים), השתמש ב-**הדגשה** ובשורות נפרדות כשיש כמה נקודות.";
         const resp = await callWithRetry(ask, 7000);
         const stamp = Date.now().toString(36);
         const recs = parseObj(textOf(resp), "recs").map((r: any, i: number) => normalizeRec(r, `${hubId}-${stamp}-${i}`, hub ? hub.name : "ברמת האתר"))
+          .map((r: any) => (scopeKws.size ? { ...r, keywords: r.keywords.filter((k: string) => scopeKws.has(k)), actions: r.actions.filter((a: any) => scopeKws.has(a.keyword)) } : r))
           .filter((r: any) => r.title.trim() && (r.keywords.length > 0 || r.type === "site_strategy"));
         return jsonResponse({ recs, stop: resp.stop_reason });
       }
