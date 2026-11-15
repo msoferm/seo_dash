@@ -13,7 +13,7 @@
  * uploaded files (no page data), minus keywords the team removed (excluded_keywords).
  * Big hubs are analysed in parts ("H1.0", "H1.1" … CHILDREN_PER_PART children each) so every request
  * stays well under the edge-function time limit.
- * rev: 2026-11-15a
+ * rev: 2026-11-15b
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { FRAMEWORK } from "../_shared/intent_framework.ts";
@@ -247,6 +247,8 @@ Deno.serve(async (req) => {
           "כשאתה ממליץ — נמק (חשיפות, מיקום, איזה עמוד חזק יותר, כוונה), ציין עמודים תמיד לפי הנתיב או ה-title שלהם — לעולם אל תכתוב למשתמש מזהים כמו P8 (הם קיצור פנימי בלבד ואינם מוכרים לו), והבחן בין עובדה מהנתונים לבין הערכה שלך. " +
           "ענה בעברית, ממוקד וברור. אתה רק מייעץ — אינך משנה דבר באתר או במערכת.\n" +
           "עיצוב התשובה (חובה, כדי שיהיה קל לקרוא): כותרות קצרות עם ##, רשימות עם -, **הדגשה** למסקנות ולמספרים החשובים, שורה ריקה בין חלקים, וטבלת מרקדאון (| עמודה | עמודה |) כשמשווים כמה עמודים או מילים. " +
+          "שפה פשוטה (חובה): בטקסט למשתמש אל תשתמש בקיצורים של הנתונים — כתוב '192 חשיפות', 'מיקום ממוצע 3.2', '5 קליקים' (לא ח192 / מ3.2 / ק5), ואל תכתוב מזהים פנימיים (P8, C4, H1 כמזהה עמוד אב) — כתוב את שם הקבוצה או את נתיב העמוד. " +
+          "פתח כל המלצה בפעולה ברורה במילים פשוטות, למשל: 'צריך ליצור עמוד חדש בשם…', 'לחזק את העמוד הקיים …', 'להעביר את המילה … לעמוד …', 'לאחד את שני העמודים ולהפנות (301) את … ל…', 'להוסיף קישור פנימי מ… ל…'. בלי ז'רגון מיותר; מונח מקצועי — הסבר אותו בכמה מילים.\n" +
           "כשאתה מזכיר עמוד — כתוב את הנתיב שלו (למשל /matrix/זיווד-לרכב-מסחרי-קטן/) והמערכת תהפוך אותו לקישור. כשאתה ממליץ — הפרד בין 'מה הנתונים מראים', 'השיקולים' ו'ההמלצה'.\n\n" +
           `לקוח: ${client.name} (${client.domain}).${client.notes ? ` הערות על העסק: ${client.notes}` : ""}\n\n${snapshot}`,
         cache_control: { type: "ephemeral" as const },
@@ -255,8 +257,10 @@ Deno.serve(async (req) => {
 
     // Internal page ids (P8) must never reach the user: swap any that slip through for the page path,
     // and collapse the "path (path)" duplicates that appear when the model wrote "P8 (path)".
+    const clusterName = new Map<string, string>();
     const unId = (t: string) => String(t || "")
       .replace(/\bP(\d+)\b/g, (m) => { const u = pageUrl.get(m); return u ? decodePath(u) : m; })
+      .replace(/\b(C_OTHER|C\d+)\b/g, (m) => { const n = clusterName.get(m); return n ? `"${n}"` : m; })
       .replace(/(\/[^\s()]+)\s*\(\1\)/g, "$1");
 
     // ---- Shared helpers: keyword/page resolution, robust JSON parsing, rec normalization ----
@@ -274,7 +278,8 @@ Deno.serve(async (req) => {
     /** Parse {"<key>":[...]} — if the answer was cut off, keep every array item that did complete. */
     const parseObj = (text: string, key: string): any[] => {
       try { const j = extractJson(text); if (Array.isArray(j?.[key])) return j[key]; if (Array.isArray(j)) return j; } catch { /* salvage below */ }
-      const i = text.indexOf("["); if (i < 0) return [];
+      const km = text.search(new RegExp(`"${key}"\\s*:\\s*\\[`));
+      const i = km >= 0 ? text.indexOf("[", km) : text.indexOf("["); if (i < 0) return [];
       const out: any[] = []; let depth = 0, objStart = -1, inStr = false, esc = false;
       for (let k = i + 1; k < text.length; k++) {
         const ch = text[k];
@@ -393,6 +398,7 @@ Deno.serve(async (req) => {
       }
 
       const clusters: any[] = cur?.map?.clusters || [];
+      for (const c of clusters) clusterName.set(c.id, `קבוצת ${c.name}`);
       const clusterText = (c: any) => `${c.id} "${c.name}" (${c.stage || "—"}) — ${c.intent}\n  מילים: ${c.keywords.map((k: string) => { const a = byKw.get(k); return a ? `${k} [ח${a.impressions}${a.pages[0] ? `, ${idOf(a.pages[0].page)} מ${a.pages[0].position}` : ""}${a.pages.length > 1 ? `, ${a.pages.length} עמודים` : ""}]` : k; }).join("; ")}`;
 
       if (stage === "hierarchy") {
@@ -448,14 +454,14 @@ Deno.serve(async (req) => {
           "כל מילה מופיעה בהמלצה אחת לכל היותר. אל תמליץ על מה שכבר מתקיים או שכבר אושר. היה תמציתי: עד 8 המלצות, ובכל שדה טקסט רק מה שחשוב להחלטה. " +
           "סוגים: same_intent (ריכוז מילים באותו עמוד), cannibalization (כמה עמודים מתחרים), relocate (מילה מדורגת שמתאימה יותר לעמוד אחר), unassigned (שיוך מילים בלי יעד), new_page (עמוד חדש), site_strategy (מבנה/קישוריות/איחוד).\n\n" +
           `${scope}\n\n` +
-          'החזר JSON בלבד: {"recs":[{"type":"<אחד מהסוגים>","title":"<כותרת קצרה>","summary":"<משפט-שניים: מה עושים ולמה>",' +
-          '"considerations":{"facts":["<עובדה מהנתונים עם מספרים: חשיפות, מיקום, איזה עמוד>"],"intent":"<מה כוונת המשתמש ולמה המילים שייכות יחד/לחוד>","options":[{"option":"<דרך פעולה>","pros":"<יתרונות>","cons":"<חסרונות>","chosen":true}],"risks":"<סיכונים ואיך לצמצם אותם>","why":"<למה בחרנו בדרך הזו>"},' +
+          'החזר JSON בלבד: {"recs":[{"type":"<אחד מהסוגים>","title":"<כותרת קצרה>","summary":"<משפט-שניים שמתחיל בפעולה בשפה פשוטה (\"צריך ליצור עמוד חדש…\" / \"לחזק את העמוד…\" / \"להעביר את…\") ואז למה, עם מספרי חשיפות ומיקום>",' +
+          '"considerations":{"facts":["<עובדה מהנתונים במילים מלאות, למשל: \"המילה X: 192 חשיפות, העמוד /a/ במיקום ממוצע 3.2\">"],"intent":"<מה כוונת המשתמש ולמה המילים שייכות יחד/לחוד>","options":[{"option":"<דרך פעולה>","pros":"<יתרונות>","cons":"<חסרונות>","chosen":true}],"risks":"<סיכונים ואיך לצמצם אותם>","why":"<למה בחרנו בדרך הזו>"},' +
           '"keywords":["<מילים מדויקות>"],"pages":["<מזהי עמודים>"],"actions":[{"keyword":"<מילה>","target":"<מזהה עמוד היעד או new>"}],"extra_steps":"<צעדים נוספים כרשימה במרקדאון>","new_page_title":"<אם יש עמוד חדש>","priority":"high|medium|low"}]}. ' +
           "בטקסט החופשי כתוב נתיבי עמודים (לא מזהים), השתמש ב-**הדגשה** ובשורות נפרדות כשיש כמה נקודות.";
         const resp = await callWithRetry(ask, 7000);
         const stamp = Date.now().toString(36);
         const recs = parseObj(textOf(resp), "recs").map((r: any, i: number) => normalizeRec(r, `${hubId}-${stamp}-${i}`, hub ? hub.name : "ברמת האתר"))
-          .filter((r: any) => r.keywords.length > 0 || r.type === "site_strategy");
+          .filter((r: any) => r.title.trim() && (r.keywords.length > 0 || r.type === "site_strategy"));
         return jsonResponse({ recs, stop: resp.stop_reason });
       }
       return errorResponse("stage לא מוכר", 400);

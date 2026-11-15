@@ -9,6 +9,21 @@ import { Md } from "./RichText";
 import Considerations from "./Considerations";
 import StructureChat from "./StructureChat";
 import { SiteScanNote } from "./SiteScanPanel";
+import { humanize, analysisNames } from "../lib/humanize";
+
+/** Per-keyword numbers shown in each recommendation (impressions, average position, ranking page today). */
+export type KwStat = { impressions: number; position: number | null; page: string | null; fromFile: boolean };
+
+/** What the recommendation asks you to do, in plain words. */
+const DO_LABEL: Record<string, string> = {
+  new_page: "צריך ליצור עמוד חדש",
+  same_intent: "לרכז כמה מילים בעמוד אחד",
+  cannibalization: "כמה עמודים מתחרים על אותן מילים: לבחור עמוד אחד",
+  relocate: "להעביר מילים לעמוד שמתאים להן יותר",
+  unassigned: "לשייך מילים שאין להן עמוד לעמוד קיים",
+  site_strategy: "שינוי במבנה האתר / בקישורים הפנימיים",
+};
+const normU = (u: string | null | undefined) => (u ? decodePath(u).replace(/\/+$/, "").toLowerCase() : "");
 
 function decodePath(u: string): string {
   try { return decodeURIComponent(u.replace(/^https?:\/\/[^/]+/, "")) || u; } catch { return u; }
@@ -39,7 +54,7 @@ type Tab = "map" | "recs" | "chat";
 /** "יועץ מבנה האתר": one tool for the combined analysis (site map + recommendations) and the chat.
  *  The analysis runs in stages: 1) every keyword → intent cluster, 2) hierarchical site map,
  *  3) recommendations per parent page with structured considerations, 4) detailed user intent. */
-export default function StructureAdvisor({ cid, from, to, decisions, selection, onSelect, renderCards, pageOptions, kwLines }: {
+export default function StructureAdvisor({ cid, from, to, decisions, selection, onSelect, renderCards, pageOptions, kwLines, kwStats }: {
   cid: number; from: string; to: string;
   decisions: StructureDecision[];
   selection: Selection;
@@ -47,6 +62,7 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
   renderCards: (keywords: string[]) => ReactNode;
   pageOptions: { url: string; label: string }[];
   kwLines: (keywords: string[]) => string[];
+  kwStats: (keyword: string) => KwStat;
 }) {
   const qc = useQueryClient();
   const { data: analysis } = useQuery({ queryKey: ["structure-analysis", cid], queryFn: () => api.getStructureAnalysis(cid), enabled: !!cid });
@@ -58,7 +74,18 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
   const refresh = () => qc.invalidateQueries({ queryKey: ["structure-analysis", cid] });
 
   const acceptedKeys = new Set(decisions.map((d) => d.rec_key));
-  const allRecs = analysis?.recs || [];
+  const names = analysisNames(analysis);
+  const fix = (t: string | null | undefined) => humanize(t, names);
+  // Plain words instead of the AI's shorthand; cards that came back empty are hidden.
+  const allRecs: StructureRec[] = (analysis?.recs || []).filter((r) => (r.title || "").trim() || r.keywords.length).map((r) => ({
+    ...r, title: fix(r.title), explanation: fix(r.explanation), extra_steps: fix(r.extra_steps), new_page_title: r.new_page_title,
+    intent_analysis: r.intent_analysis ? fix(r.intent_analysis) : r.intent_analysis,
+    considerations: r.considerations ? {
+      facts: (r.considerations.facts || []).map(fix), intent: fix(r.considerations.intent),
+      options: (r.considerations.options || []).map((o) => ({ ...o, option: fix(o.option), pros: fix(o.pros), cons: fix(o.cons) })),
+      risks: fix(r.considerations.risks), why: fix(r.considerations.why),
+    } : r.considerations,
+  }));
   const recs = allRecs.filter((r) => !acceptedKeys.has(r.key));
   const nextColor = decisions.length ? Math.max(...decisions.map((d) => d.color)) + 1 : 0;
   const activeTab: Tab = tab ?? (recs.length ? "recs" : analysis?.hierarchy ? "map" : "chat");
@@ -180,14 +207,14 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
           </div>
 
           <div className="mt-3">
-            {activeTab === "map" && <SiteMapView analysis={analysis ?? null} onSelect={onSelect} selection={selection} />}
+            {activeTab === "map" && <SiteMapView analysis={analysis ?? null} onSelect={onSelect} selection={selection} fix={fix} />}
             {activeTab === "recs" && (
               recs.length === 0 ? (
                 <p className="text-sm text-slate-400">{analysis?.map ? "אין המלצות פתוחות." : 'עדיין לא בוצע ניתוח. לחץ "ניתוח AI כולל".'}</p>
               ) : (
                 <RecsByHub recs={recs} hubOrder={(analysis?.hierarchy?.hubs || []).map((h) => h.name)} selection={selection}
                   onToggle={(r) => onSelect(selection?.key === r.key ? null : { key: r.key, keywords: r.keywords })}
-                  renderCards={renderCards} pageOptions={pageOptions} onAsk={askAbout}
+                  renderCards={renderCards} pageOptions={pageOptions} onAsk={askAbout} kwStats={kwStats}
                   onAccept={async (r, p) => { await api.acceptStructureDecision(cid, r, { ...p, color: nextColor }); qc.invalidateQueries({ queryKey: ["structure-decisions", cid] }); qc.invalidateQueries({ queryKey: ["kw-targets", cid] }); onSelect(null); }} />
               )
             )}
@@ -203,7 +230,7 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
 }
 
 /** Stage 1+2 output: the hierarchical site map (parent → children) and every intent cluster. */
-function SiteMapView({ analysis, onSelect, selection }: { analysis: StructureAnalysis | null; onSelect: (s: Selection) => void; selection: Selection }) {
+function SiteMapView({ analysis, onSelect, selection, fix }: { analysis: StructureAnalysis | null; onSelect: (s: Selection) => void; selection: Selection; fix: (t: string) => string }) {
   const [showClusters, setShowClusters] = useState(false);
   if (!analysis?.map) return <p className="text-sm text-slate-400">עדיין לא בוצע ניתוח. לחץ "ניתוח AI כולל" כדי לבנות את מפת האתר.</p>;
   const clusters = analysis.map.clusters || [];
@@ -225,6 +252,11 @@ function SiteMapView({ analysis, onSelect, selection }: { analysis: StructureAna
         {analysis.map.missing > 0 && <span className="text-amber-700"> · {analysis.map.missing} לא סווגו (בקבוצה "לא סווגו")</span>}
         {analysis.map.scan_date ? ` · תוכן הדפים מסריקה מ-${new Date(analysis.map.scan_date).toLocaleDateString("he-IL")}` : " · ללא טקסט דפים (לא בוצעה סריקה)"}
       </div>
+      <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 leading-relaxed">
+        <b>איך לקרוא את המפה:</b> <b>עמוד אב</b> = העמוד הראשי של נושא (למשל עמוד השירות הכללי). <b>עמוד בן</b> = עמוד משנה שמתחתיו, ממוקד בתת-נושא, שמקשר לעמוד האב.
+        {" "}<span className="text-sky-700">נתיב כחול</span> = עמוד שכבר קיים באתר. <span className="text-violet-700">"עמוד חדש"</span> = צריך ליצור את העמוד.
+        {" "}<b>קבוצת כוונה</b> = מילים שמי שמחפש אותן מצפה לאותה תשובה, ולכן הן שייכות לאותו עמוד.
+      </div>
       {!analysis.hierarchy ? <p className="text-sm text-slate-400">מפת האתר עוד לא נבנתה. לחץ "המשך את הניתוח".</p> : (
         <>
           {analysis.hierarchy.hubs.map((h) => (
@@ -235,7 +267,7 @@ function SiteMapView({ analysis, onSelect, selection }: { analysis: StructureAna
                 <PageRef url={h.page_url} title={h.new_title} />
                 <ShowBtn k={`hub-${h.id}`} kws={[...kwsOf(h.clusters), ...h.children.flatMap((c) => kwsOf(c.clusters))]} />
               </div>
-              {h.why && <Md text={h.why} className="mt-1 text-slate-700" />}
+              {h.why && <Md text={fix(h.why)} className="mt-1 text-slate-700" />}
               {h.children.length > 0 && (
                 <ul className="mt-2 border-r-2 border-brand-100 pr-3 space-y-1.5">
                   {h.children.map((c, i) => (
@@ -245,7 +277,7 @@ function SiteMapView({ analysis, onSelect, selection }: { analysis: StructureAna
                         <PageRef url={c.page_url} title={c.new_title} />
                         <ShowBtn k={`child-${h.id}-${i}`} kws={kwsOf(c.clusters)} />
                       </div>
-                      {c.why && <div className="pr-4"><Md text={c.why} className="text-xs text-slate-600" /></div>}
+                      {c.why && <div className="pr-4"><Md text={fix(c.why)} className="text-xs text-slate-600" /></div>}
                     </li>
                   ))}
                 </ul>
@@ -257,8 +289,8 @@ function SiteMapView({ analysis, onSelect, selection }: { analysis: StructureAna
                     <thead><tr className="bg-slate-50 text-right"><th className="px-2 py-1 font-medium">חלופה</th><th className="px-2 py-1 font-medium">יתרונות</th><th className="px-2 py-1 font-medium">חסרונות</th></tr></thead>
                     <tbody>{h.alternatives.map((a, i) => (
                       <tr key={i} className={`border-t border-slate-100 align-top ${a.recommended ? "bg-emerald-50" : ""}`}>
-                        <td className="px-2 py-1 font-medium">{a.option}{a.recommended && <span className="badge bg-emerald-100 text-emerald-700 mr-1">מומלץ</span>}</td>
-                        <td className="px-2 py-1 text-emerald-800">{a.pros}</td><td className="px-2 py-1 text-rose-800">{a.cons}</td>
+                        <td className="px-2 py-1 font-medium">{fix(a.option)}{a.recommended && <span className="badge bg-emerald-100 text-emerald-700 mr-1">מומלץ</span>}</td>
+                        <td className="px-2 py-1 text-emerald-800">{fix(a.pros)}</td><td className="px-2 py-1 text-rose-800">{fix(a.cons)}</td>
                       </tr>))}
                     </tbody>
                   </table>
@@ -266,7 +298,7 @@ function SiteMapView({ analysis, onSelect, selection }: { analysis: StructureAna
               )}
             </div>
           ))}
-          {analysis.hierarchy.notes && <div className="bg-slate-50 rounded-lg p-3"><div className="text-xs font-semibold text-slate-600 mb-1">הערות על המבנה</div><Md text={analysis.hierarchy.notes} /></div>}
+          {analysis.hierarchy.notes && <div className="bg-slate-50 rounded-lg p-3"><div className="text-xs font-semibold text-slate-600 mb-1">הערות על המבנה</div><Md text={fix(analysis.hierarchy.notes)} /></div>}
         </>
       )}
       <button className="text-xs text-slate-500 hover:text-brand-600 inline-flex items-center gap-1" onClick={() => setShowClusters((s) => !s)}>
@@ -277,7 +309,7 @@ function SiteMapView({ analysis, onSelect, selection }: { analysis: StructureAna
           {clusters.map((c) => (
             <div key={c.id} className={`border rounded-lg p-2 text-xs ${c.id === "C_OTHER" ? "border-amber-300 bg-amber-50" : "border-slate-200"}`}>
               <div className="flex items-center gap-1.5 flex-wrap"><b className="text-slate-800 text-sm">{c.name}</b>{c.stage && <span className="badge bg-slate-100 text-slate-600">{c.stage}</span>}<ShowBtn k={`cl-${c.id}`} kws={c.keywords} /></div>
-              <div className="text-slate-600 mt-0.5">{c.intent}</div>
+              <div className="text-slate-600 mt-0.5">{fix(c.intent)}</div>
               <div className="flex flex-wrap gap-1 mt-1">{c.keywords.map((k) => <span key={k} className="bg-slate-100 rounded px-1.5 py-0.5">{k}</span>)}</div>
             </div>
           ))}
@@ -292,6 +324,7 @@ type CardProps = {
   pageOptions: { url: string; label: string }[];
   onAccept: (r: StructureRec, p: { actions: StructureAction[]; mode: "full" | "partial" | "note"; note: string | null }) => Promise<void>;
   onAsk: (r: StructureRec) => void;
+  kwStats: (keyword: string) => KwStat;
 };
 
 /** Recommendations grouped by the parent page they belong to (in site-map order). */
@@ -311,23 +344,52 @@ function RecsByHub({ recs, hubOrder, selection, ...cardProps }: { recs: Structur
   );
 }
 
-function ActionList({ actions }: { actions: StructureAction[] }) {
-  if (!actions.length) return null;
+const PageA = ({ url }: { url: string }) => (
+  <a href={url} target="_blank" rel="noreferrer" className="text-sky-700 hover:underline inline-flex items-center gap-0.5 break-all"><ExternalLink size={10} className="shrink-0" />{decodePath(url)}</a>
+);
+/** Every keyword of the recommendation: its numbers today and exactly what to do with it. */
+function ActionList({ actions, keywords, kwStats }: { actions: StructureAction[]; keywords: string[]; kwStats: (k: string) => KwStat }) {
+  const byKw = new Map(actions.map((a) => [a.keyword, a]));
+  const rows = [...new Set([...actions.map((a) => a.keyword), ...keywords])];
+  if (!rows.length) return null;
+  const totImpr = rows.reduce((n, k) => n + (kwStats(k).impressions || 0), 0);
   return (
-    <ul className="text-xs space-y-0.5">
-      {actions.map((a) => (
-        <li key={a.keyword} className="flex flex-wrap gap-1">
-          <b>{a.keyword}</b> ←
-          {a.page_url
-            ? <a href={a.page_url} target="_blank" rel="noreferrer" className="text-sky-700 hover:underline inline-flex items-center gap-0.5"><ExternalLink size={10} />{decodePath(a.page_url)}</a>
-            : <span className="text-violet-700">עמוד חדש</span>}
-        </li>
-      ))}
-    </ul>
+    <div className="overflow-x-auto">
+      <table className="w-full text-xs border border-slate-200">
+        <thead><tr className="bg-slate-50 text-right">
+          <th className="px-2 py-1 font-medium">מילת מפתח</th>
+          <th className="px-2 py-1 font-medium">חשיפות</th>
+          <th className="px-2 py-1 font-medium" title="מיקום ממוצע בגוגל (1 = ראשון)">מיקום</th>
+          <th className="px-2 py-1 font-medium">איזה עמוד מדורג עליה היום</th>
+          <th className="px-2 py-1 font-medium">מה צריך לעשות</th>
+        </tr></thead>
+        <tbody>
+          {rows.map((k) => {
+            const st = kwStats(k); const a = byKw.get(k);
+            const same = a?.page_url && st.page && normU(a.page_url) === normU(st.page);
+            return (
+              <tr key={k} className="border-t border-slate-100 align-top">
+                <td className="px-2 py-1 font-medium">{k}</td>
+                <td className="px-2 py-1 tabular-nums">{st.impressions.toLocaleString("he-IL")}</td>
+                <td className="px-2 py-1 tabular-nums">{st.position != null ? st.position.toFixed(1) : "—"}</td>
+                <td className="px-2 py-1">{st.page ? <PageA url={st.page} /> : <span className="text-slate-400">{st.fromFile ? "לא ידוע (מקובץ שהועלה)" : "אף עמוד"}</span>}</td>
+                <td className="px-2 py-1">
+                  {!a ? <span className="text-slate-400">בלי שינוי</span>
+                    : !a.page_url ? <span className="text-violet-700 font-medium inline-flex items-center gap-0.5"><FilePlus size={11} /> ליצור עמוד חדש</span>
+                    : same ? <span className="text-emerald-700">לחזק את העמוד הקיים <PageA url={a.page_url} /></span>
+                    : <span className="text-amber-800">{st.page ? "להעביר לעמוד " : "לשייך לעמוד "}<PageA url={a.page_url} /></span>}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+        {rows.length > 1 && <tfoot><tr className="border-t border-slate-200 bg-slate-50"><td className="px-2 py-1 font-medium">סה"כ {rows.length} מילים</td><td className="px-2 py-1 tabular-nums font-medium">{totImpr.toLocaleString("he-IL")}</td><td colSpan={3} /></tr></tfoot>}
+      </table>
+    </div>
   );
 }
 
-function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, onAsk }: { rec: StructureRec; selected: boolean } & CardProps) {
+function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, onAsk, kwStats }: { rec: StructureRec; selected: boolean } & CardProps) {
   const [mode, setMode] = useState<null | "partial" | "note">(null);
   const [note, setNote] = useState("");
   const SKIP = "__skip__", NEW = "__new__";
@@ -349,9 +411,12 @@ function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, 
         <span className="badge bg-slate-100 text-slate-600">{REC_TYPE_LABEL[rec.type] || rec.type}</span>
         <span className={`badge ${rec.priority === "high" ? "bg-rose-50 text-rose-600" : rec.priority === "low" ? "bg-slate-100 text-slate-500" : "bg-amber-50 text-amber-700"}`}>{PRI[rec.priority]}</span>
       </div>
+      <div className={`mt-1.5 text-sm font-semibold inline-flex items-center gap-1 ${rec.type === "new_page" || rec.actions.some((a) => !a.page_url) ? "text-violet-700" : "text-slate-800"}`}>
+        מה עושים: {rec.actions.some((a) => !a.page_url) && rec.type !== "new_page" ? `${DO_LABEL[rec.type] || ""} + צריך ליצור עמוד חדש` : (DO_LABEL[rec.type] || rec.type)}
+      </div>
       {rec.explanation && <Md text={rec.explanation} className="mt-1" />}
-      {rec.new_page_title && <div className="text-sm text-violet-700 mt-1"><b>כותרת מוצעת לעמוד החדש:</b> {rec.new_page_title}</div>}
-      <div className="mt-2"><ActionList actions={rec.actions} /></div>
+      {rec.new_page_title && <div className="text-sm text-violet-700 mt-1"><b>שם מוצע לעמוד החדש:</b> {rec.new_page_title}</div>}
+      <div className="mt-2"><ActionList actions={rec.actions} keywords={rec.keywords} kwStats={kwStats} /></div>
 
       <div className="flex flex-wrap gap-3 mt-2">
         <button className="text-sm font-medium inline-flex items-center gap-1 text-amber-700 hover:underline" onClick={() => onToggle(rec)}>
