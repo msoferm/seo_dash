@@ -2,7 +2,7 @@
  * POST { client_id }  (user-triggered "write & publish now")
  * Generates an SEO article from the client's opportunities and publishes it to their
  * WordPress. Returns the result.
- * rev: 2026-11-03b (writer honors a page's secondary keywords + user-intent analysis)
+ * rev: 2026-11-16a (proposal_id: the sample follows the approved recommendation's writing guide + word count)
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { requireTeamMember } from "../_shared/supabase.ts";
@@ -13,12 +13,14 @@ Deno.serve(async (req) => {
   if (cors) return cors;
   try {
     const { sb } = await requireTeamMember(req);
-    const { client_id, dry_run, keyword, sources, modification, internal_links } = await req.json();
+    const { client_id, dry_run, keyword, sources, modification, internal_links, proposal_id } = await req.json();
     if (!client_id) return errorResponse("חסר client_id", 400);
     // dry_run → generate a sample draft WITHOUT publishing (returns { title, body, preview }).
     if (dry_run) {
+      // A proposal made from an approved recommendation: the sample follows its writing guide and length too.
+      const { data: pp } = proposal_id ? await sb.from("blog_posts").select("brief, word_count").eq("id", proposal_id).maybeSingle() : { data: null };
       const result = keyword
-        ? await writeAndPublish(sb, client_id, keyword, { dryRun: true, sources, modification, internalLinks: internal_links })
+        ? await writeAndPublish(sb, client_id, keyword, { dryRun: true, sources, modification, internalLinks: internal_links, brief: pp?.brief || undefined, words: pp?.word_count || undefined })
         : await publishForClient(sb, client_id, { dryRun: true });
       return jsonResponse(result);
     }

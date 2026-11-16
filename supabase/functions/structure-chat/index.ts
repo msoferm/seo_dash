@@ -13,7 +13,8 @@
  * uploaded files (no page data), minus keywords the team removed (excluded_keywords).
  * Big hubs are analysed in parts ("H1.0", "H1.1" … CHILDREN_PER_PART children each) so every request
  * stays well under the edge-function time limit.
- * rev: 2026-11-15c
+ * action "rec_details": internal links (from → to, anchor, quoted/new text), title+meta and heading outlines for one recommendation.
+ * rev: 2026-11-16a
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { FRAMEWORK } from "../_shared/intent_framework.ts";
@@ -381,6 +382,75 @@ Deno.serve(async (req) => {
       return { error: "כלי לא מוכר" };
     };
 
+
+    // One recommendation in full detail: the internal links to add (from → to, anchor, quoted text or a new
+    // sentence), better titles/meta descriptions for its pages, and the heading outline of each content page.
+    if (body.action === "rec_details") {
+      const rec = ((analysisRow?.recs || []) as any[]).find((r) => r.key === String(body.rec_key || "")) || body.rec;
+      if (!rec) return errorResponse("ההמלצה לא נמצאה", 404);
+      const hubs: any[] = analysisRow?.hierarchy?.hubs || [];
+      const hub = hubs.find((h) => h.name === rec.hub);
+      const recKws: string[] = (rec.keywords || []).filter((k: string) => byKw.has(k));
+      const targetUrls = [...new Set([...(rec.pages || []), ...(rec.actions || []).map((a: any) => a.page_url)].filter(Boolean))] as string[];
+      const newTitle = rec.new_page_title || ((rec.actions || []).some((a: any) => !a.page_url) ? "עמוד חדש" : "");
+      const cand = new Set<string>();
+      for (const u of targetUrls) cand.add(norm(u));
+      if (hub) for (const u of [hub.page_url, ...(hub.children || []).map((c: any) => c.page_url)]) if (u) cand.add(norm(u));
+      for (const k of recKws) for (const r of byKw.get(k)!.pages.slice(0, 2)) cand.add(norm(r.page));
+      [...byPage.entries()].sort((a, b) => b[1].reduce((s, r) => s + r.impressions, 0) - a[1].reduce((s, r) => s + r.impressions, 0))
+        .slice(0, 4).forEach(([k]) => cand.add(k));
+      const pageBlock = (k: string) => {
+        const c = crawlByUrl.get(k); const url = c?.url || pageUrl.get(pageId.get(k) || "") || k;
+        const rs = (byPage.get(k) || []).slice().sort((a, b) => b.impressions - a.impressions);
+        return `--- ${idOf(url)} ${decodePath(url)} ---\n` +
+          `title היום: ${c?.title || "—"} | meta היום: ${c?.meta_description || "—"} | H1: ${c?.h1 || "—"} | ${rs.reduce((s, r) => s + r.impressions, 0)} חשיפות\n` +
+          `מדורג על: ${rs.slice(0, 10).map((r) => `${r.term} (מיקום ${r.position}, ${r.impressions} חשיפות)`).join("; ") || "—"}\n` +
+          (elemText(c) ? `[${elemText(c)}]\n` : "") +
+          `טקסט: ${c?.content_text ? String(c.content_text).slice(0, 2500) : "לא נסרק"}`;
+      };
+      const ask =
+        `ההמלצה שאושרה לטיפול: "${rec.title}" (${rec.type}).\n${rec.explanation || ""}\n` +
+        (rec.considerations?.why ? `בשורה התחתונה: ${rec.considerations.why}\n` : "") +
+        `מילות המפתח: ${recKws.map((k) => { const a = byKw.get(k)!; return `${k} (${a.impressions} חשיפות${a.pages[0] ? `, היום מדורג ${idOf(a.pages[0].page)} במיקום ${a.pages[0].position}` : ""})`; }).join("; ") || "—"}\n` +
+        `שיוך המילים: ${(rec.actions || []).map((a: any) => `${a.keyword} → ${a.page_url ? idOf(a.page_url) : `עמוד חדש "${newTitle}"`}`).join("; ") || "—"}\n` +
+        (hub ? `עמוד האב של ההמלצה: "${hub.name}" ${hub.page_url ? idOf(hub.page_url) : `(עמוד חדש "${hub.new_title}")`}; עמודי הבן: ${(hub.children || []).map((c: any) => `${c.name} ${c.page_url ? idOf(c.page_url) : `(חדש "${c.new_title}")`}`).join(", ") || "—"}\n` : "") +
+        `\nעמודים רלוונטיים (טקסט מהסריקה):\n${[...cand].slice(0, 10).map(pageBlock).join("\n\n")}\n\n` +
+        "המשימה — שלושה חלקים:\n" +
+        "1. קישורים פנימיים שכדאי להוסיף באתר כדי לחזק את העמודים של ההמלצה, לפי חוקי הקידום: " +
+        "קשר מעמודים חזקים ורלוונטיים (חשיפות גבוהות, נושא קרוב) אל העמוד שמחזקים; עמוד בן ↔ עמוד האב שלו; עמוד שמאחדים/מעבירים ממנו מילה — מקשר לעמוד היעד עם המילה כעוגן; " +
+        "טקסט העוגן = מילת היעד של עמוד היעד או וריאציה טבעית שלה, ולעולם לא אותו עוגן לשני עמודים שונים (זה יוצר קניבליזציה); לא לקשר עמוד לעצמו; קישור אחד לכל זוג עמודים; עדיף קישור בתוך פסקה על פני תפריט/פוטר. " +
+        "לכל קישור: אם בטקסט של העמוד היוצא יש משפט קיים שאפשר להפוך בו מילים לקישור — העתק אותו מילה במילה ל-existing_text (רק משפט שבאמת מופיע בטקסט למעלה). אם אין — כתוב ב-new_text משפט קצר וטבעי להוספה לעמוד היוצא, שכולל את העוגן. " +
+        "כשעמוד היעד עוד לא קיים (עמוד חדש) — to = \"new\". 4–10 קישורים, החשובים ביותר קודם.\n" +
+        "2. כותרת (title) ותיאור מטא לכל עמוד של ההמלצה (קיים וחדש): התאמה מדויקת לכוונת הגולש, מילת המפתח הראשית בתחילת הכותרת, הבטחה/יתרון ברור שמגדיל הקלקות. title עד 60 תווים, meta 140–155 תווים עם קריאה לפעולה. אם הקיים כבר טוב — אל תציע לשנות אותו.\n" +
+        "3. מבנה כותרות (H1/H2/H3) לכל עמוד תוכן שצריך לכתוב או לשכתב בהמלצה (עמוד חדש, או עמוד קיים שמחזקים), שעונה על כוונת המשתמש ומשלב את המילים; ומה העמוד חייב לכלול.\n\n" +
+        'החזר JSON בלבד: {"links":[{"reason":"<למה הקישור, משפט אחד>","from":"<מזהה העמוד היוצא>","to":"<מזהה עמוד היעד או new>","anchor":"<טקסט העוגן>","existing_text":"<משפט קיים מילה במילה או ריק>","new_text":"<משפט להוספה או ריק>"}],' +
+        '"meta":[{"page":"<מזהה או new>","new_title":"<כותרת>","new_meta":"<תיאור>","why":"<למה זה מתאים לכוונה ויביא יותר הקלקות>"}],' +
+        '"outlines":[{"page":"<מזהה או new>","h1":"<H1>","sections":[{"h2":"<H2>","h3":["<H3>"]}],"must_include":["<מה חייב להיות בעמוד>"]}]}. ' +
+        "בטקסט כתוב נתיבי עמודים ולא מזהים.";
+      const resp = await callWithRetry(ask, 9000);
+      const raw = textOf(resp);
+      const pageOf = (p: unknown) => { const s = String(p || "").trim(); return !s || s.toLowerCase() === "new" ? null : resolve(s); };
+      const label = (u: string | null) => (u ? decodePath(u) : `עמוד חדש: ${newTitle || "עמוד חדש"}`);
+      const links = parseObj(raw, "links").map((l: any) => {
+        const from = pageOf(l.from), toU = pageOf(l.to);
+        return { reason: unId(l.reason || ""), from_url: from, from_label: label(from), to_url: toU, to_label: label(toU), anchor: String(l.anchor || "").trim(), existing_text: unId(l.existing_text || ""), new_text: unId(l.new_text || "") };
+      }).filter((l: any) => l.from_url && l.anchor && norm(l.from_url) !== norm(l.to_url || ""));
+      const meta = parseObj(raw, "meta").map((m: any) => {
+        const u = pageOf(m.page); const c = u ? crawlByUrl.get(norm(u)) : null;
+        return { page_url: u, page_label: label(u), current_title: c?.title || "", current_meta: c?.meta_description || "", new_title: String(m.new_title || "").trim(), new_meta: String(m.new_meta || "").trim(), why: unId(m.why || "") };
+      }).filter((m: any) => m.new_title || m.new_meta);
+      const outlines = parseObj(raw, "outlines").map((o: any) => {
+        const u = pageOf(o.page);
+        return { page_url: u, page_label: label(u), h1: String(o.h1 || ""), sections: (Array.isArray(o.sections) ? o.sections : []).map((s: any) => ({ h2: String(s.h2 || ""), h3: (Array.isArray(s.h3) ? s.h3 : []).map(String) })).filter((s: any) => s.h2), must_include: (Array.isArray(o.must_include) ? o.must_include : []).map((x: any) => unId(String(x))) };
+      }).filter((o: any) => o.h1 || o.sections.length);
+      const details = { links, meta, outlines, at: new Date().toISOString() };
+      // Keep it on the recommendation so it's generated once.
+      if (analysisRow?.recs?.some((r: any) => r.key === rec.key)) {
+        const { data: row } = await sb.from("structure_ai_analysis").select("recs").eq("client_id", client_id).maybeSingle();
+        if (row) await sb.from("structure_ai_analysis").update({ recs: (row.recs || []).map((r: any) => (r.key === rec.key ? { ...r, details } : r)) }).eq("client_id", client_id);
+      }
+      return jsonResponse({ details, stop: resp.stop_reason });
+    }
 
     if (analyze) {
       // Staged, exhaustive analysis (each stage is its own request, orchestrated by the UI):

@@ -1,5 +1,6 @@
 /**
  * POST { client_id }  — semi-auto step 1: propose a topic + rationale (no article yet).
+ * rev: 2026-11-16a (writer follows the approved recommendation writing guide + word count; page rewrites become drafts)
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { requireTeamMember } from "../_shared/supabase.ts";

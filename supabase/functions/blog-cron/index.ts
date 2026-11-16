@@ -4,6 +4,7 @@
  * Returns immediately; publishes ONE client per invocation and chains to the next in a
  * background task, staying under the 150s edge-function limit.
  * Body: { index?: number }.
+ * rev: 2026-11-16a (writer follows the approved recommendation writing guide + word count; page rewrites become drafts)
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { serviceClient } from "../_shared/supabase.ts";

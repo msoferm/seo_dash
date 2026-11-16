@@ -109,7 +109,31 @@ async function fetchSourceText(url: string): Promise<string> {
 
 export interface InternalLink { url: string; anchor?: string }
 
-export async function writeAndPublish(sb: any, clientId: number, keyword: string, opts: { proposalId?: number; dryRun?: boolean; modification?: string; sources?: string[]; internalLinks?: InternalLink[] } = {}): Promise<PublishResult> {
+/** The approved recommendation's writing guide (recommendations.brief) as text for the writer. */
+export function guideText(g: any): string {
+  if (!g) return "";
+  const L: string[] = [];
+  const add = (t: string, v: unknown) => { const s = String(v || "").trim(); if (s) L.push(`## ${t}\n${s}`); };
+  add("סוג העבודה", g.kind === "rewrite" ? `שכתוב וחיזוק של העמוד הקיים ${g.page_label || g.target_url || ""} — כתוב את התוכן המלא והמשופר של העמוד` : g.kind === "new_page" ? `עמוד/מאמר חדש: ${g.page_label || ""}` : g.kind);
+  add("מה עושים ולמה", [g.summary, g.why ? `בשורה התחתונה: ${g.why}` : ""].filter(Boolean).join("\n"));
+  add("מה המחפשים רוצים (כוונת המשתמש)", g.intent);
+  if (Array.isArray(g.keywords) && g.keywords.length) add("מילות מפתח לשלב (הראשונה היא הראשית)", g.keywords.map((k: any) => `- ${k.term} (${k.impressions || 0} חשיפות${k.position ? `, מיקום היום ${k.position}` : ""})`).join("\n"));
+  if (g.outline) {
+    const o = g.outline;
+    add("מבנה הכותרות (חובה לבנות את המאמר לפיו)", [o.h1 ? `H1: ${o.h1}` : "", ...(o.sections || []).map((x: any) => `H2: ${x.h2}${(x.h3 || []).length ? `\n${x.h3.map((h: string) => `  H3: ${h}`).join("\n")}` : ""}`)].filter(Boolean).join("\n"));
+    if ((o.must_include || []).length) add("העמוד חייב לכלול", o.must_include.map((m: string) => `- ${m}`).join("\n"));
+  }
+  if (g.meta?.new_title || g.meta?.new_meta) add("כותרת SEO ותיאור מטא מומלצים", `TITLE: ${g.meta.new_title || ""}\nMETA: ${g.meta.new_meta || ""}`);
+  if ((g.links_out || []).length) add("קישורים פנימיים לשלב בתוך המאמר", g.links_out.map((l: any) => `- "${l.anchor}" → ${l.to_url || l.to_label} (${l.reason})`).join("\n"));
+  if ((g.links_in || []).length) add("עמודים שיקשרו לעמוד הזה (לידיעה — כדי שהמאמר יענה על מה שהם מבטיחים)", g.links_in.map((l: any) => `- מ${l.from_label} על "${l.anchor}"`).join("\n"));
+  add("צעדים נוספים", g.extra_steps);
+  add("כוונת המשתמש של הקבוצה (מפורט)", String(g.intent_detail || "").slice(0, 4000));
+  add("סיכונים להימנע מהם", g.risks);
+  add("הערת הצוות באישור ההמלצה", g.note);
+  return L.join("\n\n");
+}
+
+export async function writeAndPublish(sb: any, clientId: number, keyword: string, opts: { proposalId?: number; dryRun?: boolean; modification?: string; sources?: string[]; internalLinks?: InternalLink[]; brief?: any; words?: number; forceDraft?: boolean } = {}): Promise<PublishResult> {
   const { data: client } = await sb.from("clients").select("*").eq("id", clientId).maybeSingle();
   if (!client) throw new Error("לקוח לא נמצא");
   const { data: cw } = await sb.from("client_wordpress").select("*").eq("client_id", clientId).maybeSingle();
@@ -148,7 +172,10 @@ export async function writeAndPublish(sb: any, clientId: number, keyword: string
     }
   }
   const hasSources = sourcesBlock.length > 0;
-  const lengthRule = hasSources
+  const guide = guideText(opts.brief);
+  const lengthRule = opts.words && opts.words > 0
+    ? `אורך: כ-${opts.words} מילים (פלוס-מינוס 10%) — זו דרישה מחייבת. `
+    : hasSources
     ? (opts.modification && opts.modification.trim()
         ? "אורך: מאמר מקיף אך תמציתי יחסית, 700-1000 מילים, תוך ניצול הרעיונות מהמקורות. "
         : "אורך: מאמר סופר-איכותי, מעמיק ומקיף, 1100-1600 מילים, עם כיסוי רחב של הנושא. ")
@@ -156,7 +183,9 @@ export async function writeAndPublish(sb: any, clientId: number, keyword: string
 
   // #1b: internal links are now OPT-IN. The writer links ONLY to pages the user explicitly
   // chose (with their exact URLs) — and adds no internal links at all otherwise.
-  const internalLinks = (opts.internalLinks || []).filter((l) => l && typeof l.url === "string" && /^https?:\/\//i.test(l.url)).slice(0, 8);
+  // The guide's internal links (to existing pages) are always woven in, plus any the user picked.
+  const guideLinks: InternalLink[] = ((opts.brief?.links_out || []) as any[]).filter((l) => l?.to_url).map((l) => ({ url: l.to_url, anchor: l.anchor }));
+  const internalLinks = [...guideLinks, ...(opts.internalLinks || [])].filter((l, i, a) => a.findIndex((x) => x.url === l.url) === i).filter((l) => l && typeof l.url === "string" && /^https?:\/\//i.test(l.url)).slice(0, 8);
   const linksRule = internalLinks.length
     ? "שלב במאמר בדיוק את הקישורים הפנימיים הבאים — ורק אותם. עגן כל קישור על טקסט עוגן טבעי ורלוונטי בתוך המשפט, והשתמש בכתובת ה-URL המדויקת כפי שסופקה. אל תמציא קישורים פנימיים אחרים ואל תקשר לעמוד הבית. "
     : "אל תוסיף קישורים פנימיים כלל (אלא אם סופקו במפורש למטה). ";
@@ -168,6 +197,7 @@ export async function writeAndPublish(sb: any, clientId: number, keyword: string
     "אתה כותב תוכן SEO מקצועי בעברית לבלוג עסקי. כתוב מאמר איכותי, מקורי ומועיל סביב מילת המפתח — כותרת ממוקדת-SEO, מבנה H2/H3, פסקאות ורשימות. " + lengthRule +
     "שלב את מילת המפתח באופן טבעי ושזור מונחים קשורים מהרשימה שסופקה. אל תמציא עובדות/מספרים/מחירים שאינך יכול לאמת. " +
     secondaryRule + intentRule +
+    (guide ? "חובה: עקוב אחרי מדריך הכתיבה שסופק למטה — מבנה הכותרות (H1/H2/H3), מילות המפתח, כוונת המשתמש, מה העמוד חייב לכלול, הקישורים הפנימיים והכותרת/תיאור המומלצים. אם יש הנחיה נוספת מהצוות — היא גוברת על המדריך כשיש סתירה. " : "") +
     (hasSources ? "חובה: התבסס על חומרי המקור שסופקו למטה — קח מהם רעיונות, נקודות, זוויות וטקסטים, שלב אותם בצורה מקורית (בלי העתקה מילולית) והתייחס לכל אחד מהמקורות. " : "") +
     (instructions ? `הנחיות חובה של הצוות (כבד תמיד): ${instructions}\n` : "") +
     (opts.modification && opts.modification.trim() ? `שינוי/הנחיה נוספת לכתיבה הספציפית הזו (חובה לכבד): ${opts.modification.trim()}\n` : "") +
@@ -185,11 +215,12 @@ export async function writeAndPublish(sb: any, clientId: number, keyword: string
     (related.length ? `מילות מפתח קשורות (ZEFO): ${related.join(" | ")}.\n` : "") +
     (secondaryKws.length ? `ביטויי משנה שהוגדרו לעמוד היעד (שלב אותם): ${secondaryKws.join(" | ")}.\n` : "") +
     (intentConclusions ? `\n=== ניתוח כוונת המשתמש לעמוד (כבד אותו) ===\n${intentConclusions}\n=== סוף ===\n` : "") +
+    (guide ? `\n=== מדריך כתיבה למאמר (מההמלצה שאושרה — חובה לעקוב) ===\n${guide}\n=== סוף מדריך הכתיבה ===\n` : "") +
     (hasSources ? `\n=== חומרי מקור שעליך להתבסס עליהם (חובה) ===\n${sourcesBlock}\n=== סוף חומרי המקור ===\n` : "") +
     (internalLinks.length ? `\n=== קישורים פנימיים לשילוב (השתמש בכתובות המדויקות, ורק בהן) ===\n${internalLinksBlock}\n=== סוף הקישורים הפנימיים ===\n` : "") +
     `כתוב מאמר בלוג שיווקי-מקצועי.`;
 
-  const resp = await callClaude({ model: DEFAULT_MODEL, max_tokens: hasSources ? 12000 : 8000, system, messages: [{ role: "user", content: userMsg }] });
+  const resp = await callClaude({ model: DEFAULT_MODEL, max_tokens: Math.min(14000, Math.max(hasSources ? 12000 : 8000, (opts.words || 0) * 5)), system, messages: [{ role: "user", content: userMsg }] });
   const text = textOf(resp);
   const title = (text.match(/TITLE:\s*(.+)/)?.[1] || "").trim();
   const excerpt = (text.match(/EXCERPT:\s*(.+)/)?.[1] || "").trim();
@@ -203,13 +234,15 @@ export async function writeAndPublish(sb: any, clientId: number, keyword: string
   // not just a truncated opening that looks like an outline.
   if (opts.dryRun) return { title, url: "(dry-run)", status: "dry", keyword, image: !!imageQuery, excerpt, body: html, preview: html.slice(0, 350) };
 
-  return await wpPublish(sb, clientId, cw, { title, html, excerpt, keyword, imageQuery, imagePrompt, imageAlt, proposalId: opts.proposalId });
+  return await wpPublish(sb, clientId, cw, { title, html, excerpt, keyword, imageQuery, imagePrompt, imageAlt, proposalId: opts.proposalId, forceDraft: opts.forceDraft });
 }
 
 // Shared WordPress publishing step: fetch a featured image, create the post, set SEO meta,
 // and record the result. Used by both the AI writer (writeAndPublish) and the manual
 // "publish this edited version" path (publishEdited).
-async function wpPublish(sb: any, clientId: number, cw: any, f: { title: string; html: string; excerpt: string; keyword: string; imageQuery?: string; imagePrompt?: string; imageAlt?: string; proposalId?: number }): Promise<PublishResult> {
+async function wpPublish(sb: any, clientId: number, cw: any, f: { title: string; html: string; excerpt: string; keyword: string; imageQuery?: string; imagePrompt?: string; imageAlt?: string; proposalId?: number; forceDraft?: boolean }): Promise<PublishResult> {
+  // A rewrite of an existing page is written as a draft — never a second live page competing with it.
+  if (f.proposalId && !f.forceDraft) { const { data: pp } = await sb.from("blog_posts").select("target_url").eq("id", f.proposalId).maybeSingle(); if (pp?.target_url) f.forceDraft = true; }
   const { title, html, excerpt, keyword } = f;
   const site = normalizeSite(cw.site_url);
   const auth = basicAuth(cw.username, cw.app_password);
@@ -221,7 +254,7 @@ async function wpPublish(sb: any, clientId: number, cw: any, f: { title: string;
     if (img) featuredMedia = await uploadMedia(site, auth, img, f.imageAlt || title);
   } catch { /* image best-effort */ }
 
-  const postBody: any = { title, content: html, excerpt, status: cw.mode };
+  const postBody: any = { title, content: html, excerpt, status: f.forceDraft ? "draft" : cw.mode };
   if (featuredMedia) postBody.featured_media = featuredMedia;
   let res: Response;
   try {
@@ -270,7 +303,7 @@ export async function approveProposal(sb: any, proposalId: number, modification?
   const { data: p } = await sb.from("blog_posts").select("*").eq("id", proposalId).maybeSingle();
   if (!p) throw new Error("ההצעה לא נמצאה");
   if (p.status !== "proposed") throw new Error("ההצעה כבר טופלה");
-  return await writeAndPublish(sb, p.client_id, p.keyword, { proposalId, modification, sources: (p.sources as string[]) || undefined, internalLinks });
+  return await writeAndPublish(sb, p.client_id, p.keyword, { proposalId, modification, sources: (p.sources as string[]) || undefined, internalLinks, brief: p.brief || undefined, words: p.word_count || undefined, forceDraft: !!p.target_url });
 }
 
 /** Generate a featured image with AI (Pollinations — free, no API key). */

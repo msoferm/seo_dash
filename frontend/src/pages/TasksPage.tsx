@@ -4,8 +4,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Sparkles, Upload, Plus, Trash2, ListTodo, CheckCircle2, Loader2, Check, CheckCheck, X, Bot, User,
   ChevronDown, ChevronUp, ExternalLink, Activity, Wrench, Gauge, FileText, TrendingUp, Link2, Target,
-  MessageSquare, CalendarDays, LayoutList, PenTool, ListChecks,
+  MessageSquare, CalendarDays, LayoutList, PenTool, ListChecks, Newspaper, Network, Tags,
 } from "lucide-react";
+import { useTabLabel } from "../useTabLabel";
+import { WORD_OPTIONS } from "./RecEnginePage";
 import * as api from "../api";
 import type { Task, Level, RecStatus } from "../api";
 import PageHeader from "../components/PageHeader";
@@ -23,6 +25,9 @@ const PILLAR_META: Record<string, { label: string; icon: typeof Wrench }> = {
   traffic: { label: "הרחבת תנועה ותוכן חדש", icon: TrendingUp },
   authority: { label: "סמכות וקישורים", icon: Link2 },
   conversions: { label: "המרות ו-UX", icon: Target },
+  meta: { label: "כותרות ותיאורי META", icon: Tags },
+  links: { label: "קישורים פנימיים", icon: Link2 },
+  structure: { label: "מבנה האתר, איחוד עמודים והעברת מילים", icon: Network },
 };
 const PRIORITY_LABEL: Record<Level, string> = { high: "גבוהה", medium: "בינונית", low: "נמוכה" };
 const PRIORITY_BADGE: Record<Level, string> = { high: "bg-rose-50 text-rose-700", medium: "bg-amber-50 text-amber-700", low: "bg-emerald-50 text-emerald-700" };
@@ -30,16 +35,16 @@ const PRI_ORDER: Record<string, number> = { high: 0, medium: 1, low: 2 };
 
 type Action = "execute" | "done" | "ignore" | "reopen";
 
-function deepLink(cid: number, t: Task): { href: string; label: string } | null {
+/** Where the task came from — labeled with the tab's current name in the menu (follows renames). */
+function deepLink(cid: number, t: Task, label: (k: string) => string): { href: string; label: string } | null {
   // ?focus=<source_ref> → the tab scrolls to and highlights the exact item (useFocusTarget).
   const f = t.source_ref ? `?focus=${encodeURIComponent(t.source_ref)}` : "";
-  if (t.source_type === "recommendation") return { href: `/clients/${cid}/engine${f}`, label: "מנוע המלצות" };
-  if (t.source_type === "structure_decision") return { href: `/clients/${cid}/structure${f}`, label: "החלטת מבנה (ניתוח AI)" };
-  if (t.source_type === "keyword_target") return { href: `/clients/${cid}/structure${f}`, label: "ביטויי יעד ועמודי יעד" };
-  if (t.source_type === "page_intent") return { href: `/clients/${cid}/user-intent${f}`, label: "כוונת המשתמש" };
-  if (t.source_type === "audit") return { href: `/clients/${cid}/seo-tools${f}`, label: "כלי SEO" };
-  if (t.source_ref === "forums" || t.source_ref === "prospects") return { href: `/clients/${cid}/prospects`, label: "איתור קישורים" };
-  if (t.source_ref === "faq") return { href: `/clients/${cid}/pages`, label: "עמודים / FAQ" };
+  if (t.source_type === "recommendation") return { href: `/clients/${cid}/engine${f}`, label: label("engine") };
+  if (t.source_type === "structure_decision" || t.source_type === "keyword_target") return { href: `/clients/${cid}/structure${f}`, label: label("structure") };
+  if (t.source_type === "page_intent") return { href: `/clients/${cid}/user-intent${f}`, label: label("user-intent") };
+  if (t.source_type === "audit") return { href: `/clients/${cid}/seo-tools${f}`, label: label("seo-tools") };
+  if (t.source_ref === "forums" || t.source_ref === "prospects") return { href: `/clients/${cid}/prospects`, label: label("prospects") };
+  if (t.source_ref === "speed" || t.source_ref === "ux" || t.source_ref === "conversions") return { href: `/clients/${cid}/seo-tools`, label: label("seo-tools") };
   return null;
 }
 function fmtDate(d: string | null): string {
@@ -60,7 +65,22 @@ function SubtaskRow({ t, cid, onAction, onPreview, onAsk, busy, previewing, exec
   const [openPreview, setOpenPreview] = useState(false);
   const done = t.status === "done";
   const ignored = t.status === "ignored";
-  const link = deepLink(cid, t);
+  const label = useTabLabel(cid);
+  const qc = useQueryClient();
+  const link = deepLink(cid, t, label);
+  const [words, setWords] = useState(1200);
+  const toBlog = useMutation({
+    mutationFn: async () => {
+      const rec = await api.getRecommendation(Number(t.source_ref));
+      if (!rec) throw new Error("ההמלצה של המשימה לא נמצאה");
+      if (rec.blog_post_id) throw new Error(`כבר נשלח ל${label("blog")}`);
+      await api.sendRecToBlog(rec, words);
+      await api.setTaskStatus(t.id, "open", [t.note, `נשלח ל${label("blog")} (${words} מילים) ב-${new Date().toLocaleString("he-IL", { dateStyle: "short", timeStyle: "short" })}`].filter(Boolean).join("\n"));
+    },
+    onSuccess: () => ["tasks", "recs", "blog-posts"].forEach((k) => qc.invalidateQueries({ queryKey: [k, cid] })),
+  });
+  const sentToBlog = /נשלח ל/.test(t.note || "");
+  const canBlog = t.source_type === "recommendation" && !!t.source_ref && t.writes_text;
   const isClaude = t.kind === "claude";
   const pillar = showPillar && t.category ? PILLAR_META[t.category] : null;
   const overdue = t.status === "open" && !!t.due_date && t.due_date < new Date().toISOString().slice(0, 10);
@@ -86,7 +106,8 @@ function SubtaskRow({ t, cid, onAction, onPreview, onAsk, busy, previewing, exec
               {isClaude ? <><Bot size={11} /> קלוד מבצע</> : <><User size={11} /> ידני + הנחיה</>}
             </span>
             {t.page_url && <a href={t.page_url} target="_blank" rel="noreferrer" className="text-xs text-sky-700 hover:underline inline-flex items-center gap-0.5 font-medium" title={t.page_url}><ExternalLink size={11} /> העמוד באתר</a>}
-            {link && <Link to={link.href} className="text-xs text-brand-600 hover:underline inline-flex items-center gap-0.5"><ExternalLink size={11} /> {link.label}</Link>}
+            {link && <Link to={link.href} className="text-xs text-brand-600 hover:underline inline-flex items-center gap-0.5" title="הלשונית שממנה נלקחה המשימה"><ExternalLink size={11} /> מקור: {link.label}</Link>}
+            {sentToBlog && <Link to={`/clients/${cid}/blog`} className="badge bg-violet-50 text-violet-700 hover:underline inline-flex items-center gap-1"><Newspaper size={11} /> נשלח ל{label("blog")}</Link>}
             {done && t.source_type === "recommendation" && <Link to={`/clients/${cid}/impact`} className="text-xs text-emerald-600 hover:underline inline-flex items-center gap-0.5"><Activity size={11} /> מעקב השפעה</Link>}
             {done && /בוצע דרך/.test(t.note || "") && <span className="badge bg-emerald-50 text-emerald-600">✓ {(t.note || "").match(/בוצע דרך[^\n]*/)?.[0]}</span>}
           </div>
@@ -110,6 +131,7 @@ function SubtaskRow({ t, cid, onAction, onPreview, onAsk, busy, previewing, exec
             </div>
           )}
           {execError && <div className="mt-1.5 text-xs text-rose-600">{execError}</div>}
+          {toBlog.isError && <div className="mt-1.5 text-xs text-rose-600">{(toBlog.error as Error).message}</div>}
 
           {/* Note input for "בצע + הערה" */}
           {showNote && t.status === "open" && (
@@ -128,6 +150,16 @@ function SubtaskRow({ t, cid, onAction, onPreview, onAsk, busy, previewing, exec
           {/* Actions */}
           {t.status === "open" && !showNote && (
             <div className="flex flex-wrap gap-1.5 mt-2.5">
+              {canBlog && !sentToBlog && (
+                <span className="inline-flex items-center gap-1">
+                  <button className="btn-primary text-xs py-1 px-2 bg-violet-600 hover:bg-violet-700" disabled={toBlog.isPending} onClick={() => toBlog.mutate()} title={`יוצר הצעת מאמר ב${label("blog")} עם מדריך הכתיבה המלא של ההמלצה`}>
+                    {toBlog.isPending ? <Loader2 size={13} className="animate-spin" /> : <Newspaper size={13} />} שלח לבלוג האוטומטי
+                  </button>
+                  <select className="input py-0.5 text-xs w-auto" value={words} onChange={(e) => setWords(Number(e.target.value))} title="כמות מילים למאמר">
+                    {WORD_OPTIONS.map((w) => <option key={w} value={w}>{w} מילים</option>)}
+                  </select>
+                </span>
+              )}
               <button className="btn-secondary text-xs py-1 px-2 border-indigo-200 text-indigo-700" disabled={previewing} onClick={() => onPreview(t)} title={t.writes_text ? "קלוד יכתוב טיוטה לבדיקה — בלי לבצע" : "קבל פירוט מדויק מה לעשות"}>
                 {previewing ? <Loader2 size={13} className="animate-spin" /> : t.writes_text ? <PenTool size={13} /> : <ListChecks size={13} />}
                 {t.writes_text ? "כתוב טיוטה" : "פרט מה לעשות"}
@@ -235,7 +267,8 @@ export default function TasksPage() {
       if (action === "execute") {
         if (t.source_type === "recommendation" && t.source_ref) {
           const r = await api.applyRecommendation(Number(t.source_ref), note || undefined);
-          await api.setTaskStatus(t.id, "done", note ? `${r.note}\nהערה: ${note}` : r.note);
+          // Sent to the auto-blog: the task stays open until the article is written there.
+          await api.setTaskStatus(t.id, r.applied === false ? "open" : "done", note ? `${r.note}\nהערה: ${note}` : r.note);
         } else if (t.source_type === "audit" && t.source_ref) {
           const r = await api.applyAuditFix(Number(t.source_ref), note || undefined);
           await api.setTaskStatus(t.id, "done", note ? `${r.note}\nהערה: ${note}` : r.note);
@@ -297,7 +330,7 @@ export default function TasksPage() {
         subtitle="תכנית עבודה אסטרטגית ל-3 חודשים, מחולקת לפי ימים — נבנית מכל נתוני המערכת"
         actions={
           <>
-            <button className="btn-primary" onClick={() => { if (!pillars.length || confirm("בנייה מחדש תחליף את התכנית הקיימת (משימות ידניות יישמרו). להמשיך?")) plan.mutate(); }} disabled={plan.isPending}>
+            <button className="btn-primary" onClick={() => { if (!pillars.length || confirm("בנייה מחדש תחליף את התכנית הקיימת (משימות ידניות יישמרו). המשימות ייבנו מההמלצות שאושרו בהצעות שיפור תוכן + שאר הנושאים (טכני, מהירות, סמכות, המרות). להמשיך?")) plan.mutate(); }} disabled={plan.isPending}>
               {plan.isPending ? <Loader2 size={18} className="animate-spin" /> : <Sparkles size={18} />}
               {plan.isPending ? "בונה תכנית..." : pillars.length ? "בנה תכנית מחדש" : "בנה תכנית 3 חודשים"}
             </button>

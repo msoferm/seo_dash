@@ -1,4 +1,6 @@
 import { useRef, useState } from "react";
+import WritingGuideView from "../components/WritingGuideView";
+import { WORD_OPTIONS } from "./RecEnginePage";
 import { useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Newspaper, Loader2, Plug, Check, ExternalLink, Trash2, Send, CalendarClock, AlertTriangle, Save, Lightbulb, X, Pencil, MessageCircle, Link2, Plus, ChevronDown, ChevronUp, RotateCcw, Target, Folder, FolderPlus } from "lucide-react";
@@ -64,8 +66,10 @@ const STATUS_LABEL: Record<string, string> = { publish: "פורסם", draft: "ט
 
 function ProposalCard({ cid, p, client }: { cid: number; p: BlogPost; client?: { name?: string; domain?: string } | null }) {
   const qc = useQueryClient();
-  const invalidate = () => { qc.invalidateQueries({ queryKey: ["wp", cid] }); qc.invalidateQueries({ queryKey: ["blog-posts", cid] }); };
+  const invalidate = () => ["wp", "blog-posts", "recs", "tasks"].forEach((k) => qc.invalidateQueries({ queryKey: [k, cid] }));
   const [modOpen, setModOpen] = useState(false);
+  const [words, setWords] = useState<number>(p.word_count || (p.brief ? 1200 : 900));
+  const saveWords = useMutation({ mutationFn: (w: number) => api.setBlogWordCount(p.id, w), onSuccess: invalidate });
   const [modText, setModText] = useState("");
   const [chatOpen, setChatOpen] = useState(false);
   const [chatSeed, setChatSeed] = useState<AssistantSeed | null>(null);
@@ -93,7 +97,7 @@ function ProposalCard({ cid, p, client }: { cid: number; p: BlogPost; client?: {
   const reject = useMutation({ mutationFn: () => api.rejectBlogProposal(p.id), onSuccess: invalidate });
   const markDone = useMutation({ mutationFn: () => api.setBlogPostDone(p.id), onSuccess: invalidate });
   const sample = useMutation({
-    mutationFn: () => api.sampleBlog(cid, p.keyword || undefined, cleanSources, modOpen ? modText.trim() : undefined),
+    mutationFn: () => api.sampleBlog(cid, p.keyword || undefined, cleanSources, modOpen ? modText.trim() : undefined, undefined, p.id),
     onSuccess: (data) => { setEditTitle(data.title || ""); setEditExcerpt(data.excerpt || ""); setLinksAdded(0); },
   });
   const publishEdited = useMutation({ mutationFn: () => api.publishEditedBlog(cid, { title: editTitle, html: editorRef.current?.getHtml() || "", excerpt: editExcerpt, keyword: p.keyword || undefined, proposalId: p.id }), onSuccess: invalidate });
@@ -108,6 +112,8 @@ function ProposalCard({ cid, p, client }: { cid: number; p: BlogPost; client?: {
 
   return (
     <li className="border border-slate-200 rounded-lg p-3">
+      {p.brief && <div className="mb-3"><WritingGuideView g={p.brief} title="מדריך הכתיבה למאמר (הכלי כותב לפיו)" /></div>}
+      {p.target_url && <div className="mb-2 text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded p-2">זה שכתוב של עמוד קיים ({(() => { try { return decodeURIComponent(p.target_url!.replace(/^https?:\/\/[^/]+/, "")); } catch { return p.target_url; } })()}). כדי לא ליצור עמוד כפול שמתחרה בו — "בצע" כותב את המאמר כ<b>טיוטה</b> בוורדפרס ולא מפרסם. את התוכן מעבירים לעמוד הקיים.</div>}
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="font-medium text-slate-900">{p.title}</div>
@@ -122,9 +128,14 @@ function ProposalCard({ cid, p, client }: { cid: number; p: BlogPost; client?: {
           {sample.isPending ? <Loader2 size={15} className="animate-spin" /> : <Newspaper size={15} />} צור דוגמה
         </button>
         <button className="btn-primary text-sm py-1.5" onClick={() => approve.mutate(undefined)} disabled={approve.isPending}>
-          {approve.isPending ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />} {approve.isPending ? "כותב ומפרסם..." : "בצע (כתוב ופרסם)"}
+          {approve.isPending ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />} {approve.isPending ? (p.target_url ? "כותב טיוטה..." : "כותב ומפרסם...") : p.target_url ? "בצע (כתוב כטיוטה)" : "בצע (כתוב ופרסם)"}
         </button>
-        <button className="btn-secondary text-sm py-1.5" onClick={() => setModOpen((o) => !o)}><Pencil size={15} /> בצע עם שינוי</button>
+        <button className="btn-secondary text-sm py-1.5" onClick={() => setModOpen((o) => !o)}><Pencil size={15} /> בצע עם הערה</button>
+        <label className="text-xs text-slate-500 inline-flex items-center gap-1" title="כמות המילים במאמר">אורך:
+          <select className="input py-1 text-xs w-auto" value={words} onChange={(e) => { const w = Number(e.target.value); setWords(w); saveWords.mutate(w); }}>
+            {[...new Set([...WORD_OPTIONS, words])].sort((a, b) => a - b).map((w) => <option key={w} value={w}>{w} מילים</option>)}
+          </select>
+        </label>
         <button className={`btn-secondary text-sm py-1.5 ${savedCount ? "text-brand-700 border-brand-200 bg-brand-50" : ""}`} onClick={() => setSrcOpen((o) => !o)}>
           <Link2 size={15} /> הוספת מקורות{savedCount ? ` (${savedCount})` : ""}
         </button>
@@ -137,9 +148,9 @@ function ProposalCard({ cid, p, client }: { cid: number; p: BlogPost; client?: {
 
       {modOpen && (
         <div className="mt-2">
-          <textarea className="input" rows={2} placeholder="מה לשנות/להוסיף בכתיבה (למשל: טון שיווקי יותר, הוסף קריאה לפעולה, התמקד באזור X, מאמר קצר יותר)" value={modText} onChange={(e) => setModText(e.target.value)} />
+          <textarea className="input" rows={2} placeholder={p.brief ? "הערה לכתיבה — תתווסף למדריך הכתיבה (למשל: טון שיווקי יותר, הוסף קריאה לפעולה, התמקד באזור X)" : "מה לשנות/להוסיף בכתיבה (למשל: טון שיווקי יותר, הוסף קריאה לפעולה, התמקד באזור X, מאמר קצר יותר)"} value={modText} onChange={(e) => setModText(e.target.value)} />
           <button className="btn-primary text-sm py-1.5 mt-2" onClick={() => approve.mutate(modText.trim() || undefined)} disabled={approve.isPending || !modText.trim()}>
-            {approve.isPending ? <Loader2 size={15} className="animate-spin" /> : <Send size={15} />} כתוב עם השינוי
+            {approve.isPending ? <Loader2 size={15} className="animate-spin" /> : <Send size={15} />} בצע עם ההערה
           </button>
         </div>
       )}

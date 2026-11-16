@@ -3,7 +3,9 @@
  * Applies a recommendation:
  *  - page-edit types (title_meta / improve_page / add_keywords) → edit the live WordPress
  *    page (reversible via revisions).
- *  - new_content → create a blog proposal for the keyword (flows into the Blog tab).
+ *  - new_content → create a blog proposal for the keyword (flows into the Blog tab); an approved
+ *    recommendation sends its full writing guide and stays open until the article is written.
+ * rev: 2026-11-16a
  *  - cannibalization / internal_link / other → mark done (needs manual/multi-page work).
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
@@ -49,6 +51,17 @@ Deno.serve(async (req) => {
     }
 
     if (r.type === "new_content") {
+      // Approved recommendation → a blog proposal with its full writing guide; it's done when the article is written.
+      if (r.brief) {
+        if (!r.blog_post_id) {
+          const { data: bp } = await sb.from("blog_posts").insert({
+            client_id: r.client_id, keyword: r.brief.main_keyword || r.keyword, status: "proposed", rec_id: r.id, brief: r.brief, word_count: 1200,
+            title: r.brief.outline?.h1 || String(r.title).replace(/^ליצור עמוד חדש:\s*/, ""), reason: `מתוך ההמלצה שאושרה: ${r.brief.rec_title}\n${r.action || ""}${modification ? `\nהערה: ${modification}` : ""}`,
+          }).select("id").single();
+          if (bp) await sb.from("recommendations").update({ blog_post_id: bp.id }).eq("id", rec_id);
+        }
+        return jsonResponse({ applied: false, note: "נשלח לבלוג האוטומטי עם מדריך הכתיבה — המשימה תסומן כבוצעה כשהמאמר ייכתב." });
+      }
       await sb.from("blog_posts").insert({ client_id: r.client_id, keyword: r.keyword, title: `הצעת מאמר: ${r.keyword}`, reason: `מהמלצות: ${r.opportunity}`, status: "proposed" });
       const note = "נוצרה הצעת מאמר בטאב 'בלוג אוטומטי' — אשר שם כדי לכתוב ולפרסם.";
       await sb.from("recommendations").update({ status: "done", applied_note: note, applied_at: new Date().toISOString(), clicks_before: clicksBefore }).eq("id", rec_id);

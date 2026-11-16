@@ -8,7 +8,11 @@
  * reason, sensible defaults are used, so a plan is always produced.
  *
  * Replaces any previous generated plan (source='plan'); manual/upload tasks are untouched.
- * rev: 2026-11-03a (saved user-intent conclusions become executable tasks)
+ * Content work comes ONLY from recommendations approved in "ביטויי יעד ועמודי יעד" (recommendations with a
+ * rec_key, all statuses — done ones show as done), split by department. Other areas (technical audit issues,
+ * speed, authority, conversions/UX) stay; content-type audit issues, the old keyword-target / user-intent /
+ * FAQ content tasks are no longer added.
+ * rev: 2026-11-16a
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { requireTeamMember } from "../_shared/supabase.ts";
@@ -21,19 +25,26 @@ const PILLARS: { key: string; title: string }[] = [
   { key: "traffic", title: "הרחבת תנועה ותוכן חדש" },
   { key: "authority", title: "סמכות וקישורים" },
   { key: "conversions", title: "המרות ו-UX" },
+  { key: "meta", title: "כותרות ותיאורי META" },
+  { key: "links", title: "קישורים פנימיים" },
+  { key: "structure", title: "מבנה האתר, איחוד עמודים והעברת מילים" },
 ];
 const PILLAR_KEYS = new Set(PILLARS.map((p) => p.key));
-const CLAUDE_REC_TYPES = new Set(["title_meta", "improve_page", "add_keywords", "new_content", "internal_link"]);
+const CLAUDE_REC_TYPES = new Set(["title_meta", "improve_page", "add_keywords", "new_content"]);
 
 function pillarForRec(type: string): string {
   if (type === "new_content" || type === "performance_drop") return "traffic";
   if (type === "technical") return "technical";
+  if (type === "title_meta") return "meta";
+  if (type === "internal_link") return "links";
+  if (type === "cannibalization" || type === "site_structure") return "structure";
   return "content";
 }
+const REC_STATUS: Record<string, string> = { pending: "open", applied: "done", done: "done", ignored: "ignored" };
 function auditPillar(issue: string): string {
   return /h1|מטא|meta|כותר|title|תוכן|content|faq|alt|תיאור/i.test(issue) ? "content" : "technical";
 }
-const DEFAULT_MONTH: Record<string, number> = { technical: 1, content: 1, speed: 1, traffic: 2, authority: 2, conversions: 3 };
+const DEFAULT_MONTH: Record<string, number> = { technical: 1, content: 1, speed: 1, meta: 1, structure: 1, links: 2, traffic: 2, authority: 2, conversions: 3 };
 const clampMonth = (m: any, def: number): number => { const n = parseInt(m); return n >= 1 && n <= 3 ? n : def; };
 const valLevel = (v: any, def = "medium"): string => (["high", "medium", "low"].includes(v) ? v : def);
 
@@ -41,9 +52,9 @@ interface Sub {
   key: string; pillar: string; kind: string; title: string; details: string;
   source_type: string; source_ref: string;
   month: number; priority: string; impact: string; effort: string; note: string | null;
-  writes_text?: boolean; page_url?: string | null; due_date?: string;
+  writes_text?: boolean; page_url?: string | null; due_date?: string; status?: string;
 }
-const WRITES_TEXT_REC = new Set(["new_content", "improve_page", "title_meta", "add_keywords"]);
+const WRITES_TEXT_REC = new Set(["new_content", "improve_page"]);
 
 const PRI_ORDER: Record<string, number> = { high: 0, medium: 1, low: 2 };
 function iso(d: Date): string { return d.toISOString().slice(0, 10); }
@@ -80,7 +91,7 @@ Deno.serve(async (req) => {
     if (!client) return errorResponse("לקוח לא נמצא", 404);
 
     const [recRes, auditRes, forumRes, prospectRes, pagesRes, convRes] = await Promise.all([
-      sb.from("recommendations").select("id, type, title, action, opportunity, potential, page").eq("client_id", client_id).eq("status", "pending").limit(25),
+      sb.from("recommendations").select("id, type, title, action, opportunity, potential, page, status, keywords, approved_at, brief").eq("client_id", client_id).not("rec_key", "is", null).order("score", { ascending: false }).limit(400),
       sb.from("audit_issues").select("id, issue, fix, severity, page").eq("client_id", client_id).eq("status", "pending").limit(15),
       sb.from("forum_leads").select("id").eq("client_id", client_id).eq("status", "new"),
       sb.from("link_prospects").select("id").eq("client_id", client_id).eq("status", "new"),
@@ -91,12 +102,6 @@ Deno.serve(async (req) => {
     const recs = recRes.data || [], audits = auditRes.data || [], pages = pagesRes.data || [], conv = convRes.data || [];
     const forumNew = (forumRes.data || []).length, prospectNew = (prospectRes.data || []).length;
     const pagesNoFaq = pages.filter((p: any) => !p.has_faq).length;
-    // #3 sync: the declared keyword→page targets (from the structure tab).
-    const { data: ktData } = await sb.from("keyword_targets").select("keyword, page_url, intent, notes").eq("client_id", client_id).eq("status", "active");
-    const ktargets = (ktData || []) as any[];
-    // Part 3 sync: saved user-intent analyses steer the plan (conclusions become executable tasks).
-    const { data: intentData } = await sb.from("page_intent").select("page_url, conclusions, quality_score, primary_keywords").eq("client_id", client_id);
-    const intents = (intentData || []) as any[];
 
     const subs: Sub[] = [];
     const push = (s: Partial<Sub> & { pillar: string; kind: string; title: string; source_type: string; source_ref: string; key: string }) =>
@@ -105,16 +110,28 @@ Deno.serve(async (req) => {
         ...s,
       } as Sub);
 
-    // --- Real, executable candidates ---
-    for (const r of recs) push({
-      key: `rec:${r.id}`, pillar: pillarForRec(r.type), kind: CLAUDE_REC_TYPES.has(r.type) ? "claude" : "manual",
-      title: (r.title || "").slice(0, 160), details: (r.action || r.opportunity || "").slice(0, 300),
-      source_type: "recommendation", source_ref: String(r.id), page_url: r.page || null,
-      priority: r.potential && ["high", "medium", "low"].includes(r.potential) ? r.potential : "medium",
-      impact: r.potential && ["high", "medium", "low"].includes(r.potential) ? r.potential : "medium",
-      writes_text: WRITES_TEXT_REC.has(r.type),
-    });
-    for (const a of audits) push({
+    // --- Approved recommendations (from "ביטויי יעד ועמודי יעד", via "הצעות שיפור תוכן") ---
+    const he = (d: string | null) => (d ? new Date(d).toLocaleDateString("he-IL", { timeZone: "Asia/Jerusalem" }) : "");
+    for (const r of recs) {
+      const b = r.brief || {};
+      const details = [
+        r.action ? `מה עושים: ${r.action}` : "",
+        b.why || r.opportunity ? `למה: ${b.why || r.opportunity}` : "",
+        (r.keywords || []).length && r.type !== "internal_link" ? `מילות מפתח: ${(r.keywords || []).slice(0, 12).join(", ")}` : "",
+        b.rec_title ? `מתוך ההמלצה שאושרה${r.approved_at ? ` ב-${he(r.approved_at)}` : ""}: ${b.rec_title}` : "",
+      ].filter(Boolean).join("\n");
+      push({
+        key: `rec:${r.id}`, pillar: pillarForRec(r.type), kind: CLAUDE_REC_TYPES.has(r.type) ? "claude" : "manual",
+        title: (r.title || "").slice(0, 200), details: details.slice(0, 1800),
+        source_type: "recommendation", source_ref: String(r.id), page_url: r.page || null,
+        priority: r.potential && ["high", "medium", "low"].includes(r.potential) ? r.potential : "medium",
+        impact: r.potential && ["high", "medium", "low"].includes(r.potential) ? r.potential : "medium",
+        effort: r.type === "new_content" ? "high" : r.type === "title_meta" || r.type === "internal_link" ? "low" : "medium",
+        writes_text: WRITES_TEXT_REC.has(r.type), status: REC_STATUS[r.status] || "open",
+      });
+    }
+    // Other areas from the other tabs (SEO tools etc.) — everything except content, which comes from approvals.
+    for (const a of audits.filter((a: any) => auditPillar(a.issue || "") !== "content")) push({
       key: `audit:${a.id}`, pillar: auditPillar(a.issue || ""), kind: "claude",
       title: (a.issue || "").slice(0, 160), details: (a.fix || "").slice(0, 300),
       source_type: "audit", source_ref: String(a.id), page_url: a.page || null,
@@ -122,51 +139,24 @@ Deno.serve(async (req) => {
       writes_text: auditPillar(a.issue || "") === "content",
     });
 
-    // --- #3: ensure every declared keyword target has a task (deduped vs recs already covering it) ---
-    for (const t of ktargets) {
-      const kw = (t.keyword || "").trim(); if (!kw) continue;
-      if (recs.some((r: any) => (r.title || "").includes(kw))) continue; // already covered by a recommendation-derived task
-      const noteLine = t.notes ? ` הערת צוות: ${t.notes}` : "";
-      if (t.intent === "new_page") {
-        push({ key: `kt:${kw}`, pillar: "traffic", kind: "claude", title: `כתיבת עמוד חדש לביטוי "${kw}"`, details: `הוגדר כיעד לעמוד חדש בלשונית 'אופטימיזציית מבנה ומילות מפתח'.${noteLine}`, source_type: "keyword_target", source_ref: kw, page_url: t.page_url || null, priority: "medium", impact: "high", writes_text: true });
-      } else {
-        push({ key: `kt:${kw}`, pillar: "content", kind: "claude", title: `חיזוק עמוד היעד לביטוי "${kw}"`, details: `חזק את עמוד היעד ${t.page_url || "(ללא URL)"} — כותרת/תיאור/תוכן/קישורים פנימיים, ומניעת קניבליזציה.${noteLine}`, source_type: "keyword_target", source_ref: kw, page_url: t.page_url || null, priority: "medium", impact: "high", writes_text: true });
-      }
-    }
-
-    // --- Part 3: a task per page with a saved user-intent analysis (apply its conclusions) ---
-    for (const it of intents) {
-      const concl = (it.conclusions || "").trim();
-      if (!concl) continue;
-      const kw = (it.primary_keywords || [])[0] || "";
-      push({
-        key: `intent:${it.page_url}`, pillar: "content", kind: "claude",
-        title: `יישום מסקנות כוונת המשתמש${kw ? ` לביטוי "${kw}"` : ""}`,
-        details: `לפי ניתוח כוונת המשתמש של העמוד${it.quality_score != null ? ` (ציון איכות נוכחי ${it.quality_score}/10)` : ""}: ${concl.slice(0, 400)}`,
-        source_type: "page_intent", source_ref: it.page_url, page_url: it.page_url,
-        priority: it.quality_score != null && it.quality_score <= 5 ? "high" : "medium", impact: "high", writes_text: true,
-      });
-    }
-
     // --- Deterministic advisory (always reliable) ---
     let adv = 0;
     push({ key: `adv:${adv++}`, pillar: "speed", kind: "manual", title: "בדיקת מהירות ו-Core Web Vitals", details: "הרץ PageSpeed Insights לעמודים המובילים וטפל ב-LCP / CLS / INP (תמונות, קאשינג, סקריפטים).", source_type: "tool", source_ref: "speed", month: 1, priority: "high", impact: "high" });
-    if (pagesNoFaq > 0) push({ key: `adv:${adv++}`, pillar: "content", kind: "claude", title: `הוספת FAQ ל-${pagesNoFaq} עמודים ללא FAQ`, details: "צור FAQ מובנה (Schema) לעמודים מרכזיים — משפר נראות ו-Rich Results.", source_type: "tool", source_ref: "faq", month: 2, priority: "medium", impact: "medium", writes_text: true });
     if (forumNew + prospectNew > 0) push({ key: `adv:${adv++}`, pillar: "authority", kind: "manual", title: `טיפול ב-${forumNew + prospectNew} הזדמנויות קישור`, details: `${forumNew} בפורומים, ${prospectNew} באיתור קישורים — עבור, אשר ובצע את המתאימות.`, source_type: "tool", source_ref: forumNew ? "forums" : "prospects", month: 2, priority: "medium", impact: "high" });
     if (conv.length) push({ key: `adv:${adv++}`, pillar: "conversions", kind: "manual", title: "שיפור מקורות עם המרה נמוכה", details: conv.map((c: any) => `${c.source || c.channel || "ישיר"}: ${c.conversions}/${c.sessions}`).slice(0, 4).join(" | "), source_type: "tool", source_ref: "conversions", month: 3, priority: "medium", impact: "high" });
     push({ key: `adv:${adv++}`, pillar: "conversions", kind: "manual", title: "שיפור חווית משתמש (UX) בעמודים המובילים", details: "בדוק CTA, טפסים, בהירות הצעת הערך ומסלול ההמרה בעמודים המובילים.", source_type: "tool", source_ref: "ux", month: 3, priority: "medium", impact: "medium" });
 
-    if (subs.length === 0) return jsonResponse({ created: 0, pillars: 0, note: "אין מספיק נתונים לבניית תכנית. הרץ קודם מנוע המלצות/אודיט." });
+    if (subs.length === 0) return jsonResponse({ created: 0, pillars: 0, note: "אין מספיק נתונים לבניית תכנית. אשר המלצות בלשונית ביטויי יעד ועמודי יעד." });
 
     // --- Compact scheduling pass with Claude (best-effort; defaults on failure) ---
     try {
-      const list = subs.map((s) => `${s.key} | ${s.pillar} | ${s.title}`).join("\n");
+      const list = subs.filter((s) => (s.status || "open") === "open").map((s) => `${s.key} | ${s.pillar} | ${s.title}`).join("\n");
       const system =
         "אתה אסטרטג SEO. לפניך רשימת תתי-משימות (מפתח | עמוד-תווך | כותרת). שבץ כל אחת לתכנית 3 חודשים: " +
         "חודש 1 = ניצחונות מהירים + תשתית קריטית; חודש 2 = עומק תוכן ותוכן חדש; חודש 3 = סמכות והמרות. " +
         'החזר אך ורק JSON קומפקטי: {"schedule":{"<key>":{"month":1,"priority":"high|medium|low","impact":"high|medium|low","effort":"high|medium|low"}}}. ' +
         "התחל ישירות ב-{ ואל תוסיף טקסט.";
-      const resp = await callClaude({ model: DEFAULT_MODEL, max_tokens: 3000, system, messages: [{ role: "user", content: list }] });
+      const resp = await callClaude({ model: DEFAULT_MODEL, max_tokens: 8000, system, messages: [{ role: "user", content: list }] });
       const parsed = extractJson(textOf(resp));
       const sched = parsed?.schedule || parsed || {};
       for (const s of subs) {
@@ -203,14 +193,19 @@ Deno.serve(async (req) => {
         client_id, parent_id: pillarId.get(s.pillar)!, category: s.pillar, is_pillar: false,
         title: s.title, details: s.details || null, kind: s.kind, target_month: s.month, due_date: s.due_date || null,
         writes_text: !!s.writes_text, page_url: s.page_url || null, priority: s.priority, impact: s.impact, effort: s.effort, note: s.note,
-        source_type: s.source_type, source_ref: s.source_ref || null, source: "plan", status: "open", sort_order: i,
+        source_type: s.source_type, source_ref: s.source_ref || null, source: "plan", status: s.status || "open", sort_order: i,
+        done_at: s.status === "done" ? new Date().toISOString() : null,
       }));
     for (let i = 0; i < rows.length; i += 200) {
       const { error } = await sb.from("tasks").insert(rows.slice(i, i + 200));
       if (error) throw new Error(`subtask insert: ${error.message}`);
     }
 
-    return jsonResponse({ created: rows.length, pillars: usedPillars.length });
+    // A recommendation done before the plan existed got a stand-alone "done" task (sync trigger) — the plan task replaces it.
+    const recRefs = recs.filter((r: any) => r.status !== "pending").map((r: any) => String(r.id));
+    if (recRefs.length) await sb.from("tasks").delete().eq("client_id", client_id).neq("source", "plan").eq("source_type", "recommendation").in("source_ref", recRefs);
+    const approved = recs.length;
+    return jsonResponse({ created: rows.length, pillars: usedPillars.length, note: approved ? `כולל ${approved} משימות מההמלצות שאושרו.` : "אין עדיין המלצות שאושרו — התכנית כוללת רק את הנושאים הטכניים/מהירות/סמכות/המרות. אשר המלצות בלשונית ביטויי יעד ועמודי יעד ובנה מחדש." });
   } catch (e) {
     return errorResponse(`שגיאה בבניית התכנית: ${(e as Error).message}`, 500);
   }

@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Sparkles, Loader2, Check, PencilLine, StickyNote, Eye, EyeOff, ExternalLink, CheckCircle2, Bot, Network, ListChecks, MessageCircle, FilePlus, ChevronDown, ChevronUp, PlayCircle } from "lucide-react";
+import { Sparkles, Loader2, Check, PencilLine, StickyNote, Eye, EyeOff, ExternalLink, CheckCircle2, Bot, Network, ListChecks, MessageCircle, FilePlus, ChevronDown, ChevronUp, PlayCircle, Link2 } from "lucide-react";
 import * as api from "../api";
-import type { StructureAction, StructureDecision, StructureRec, StructureAnalysis } from "../api";
+import type { StructureAction, StructureDecision, StructureRec, StructureAnalysis, RecLink } from "../api";
+import { LinksTable, MetaTable } from "./WritingGuideView";
 import { SELECTED_COLOR, REC_TYPE_LABEL } from "../lib/decisionColors";
 import { Md } from "./RichText";
 import Considerations from "./Considerations";
@@ -78,6 +79,14 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
   const refresh = () => qc.invalidateQueries({ queryKey: ["structure-analysis", cid] });
 
   const acceptedKeys = new Set(decisions.map((d) => d.rec_key));
+  const { data: engineRecs } = useQuery({ queryKey: ["recs", cid], queryFn: () => api.listRecommendations(cid), enabled: !!cid });
+  const approvedLinks = new Set((engineRecs || []).filter((r) => r.type === "internal_link" && r.brief?.link).map((r) => `${r.rec_key}#${api.linkKey(r.brief!.link!)}`));
+  const genDetails = async (r: StructureRec) => { const d = await api.structureRecDetails(cid, from, to, r); await refresh(); return d; };
+  const detailProps = {
+    onDetails: async (r: StructureRec) => { await genDetails(r); },
+    linkApproved: (r: StructureRec, l: RecLink) => approvedLinks.has(`${r.key}#${api.linkKey(l)}`),
+    onApproveLink: async (r: StructureRec, l: RecLink) => { await api.approveInternalLink(cid, r, l); await qc.invalidateQueries({ queryKey: ["recs", cid] }); },
+  };
   const names = analysisNames(analysis);
   const fix = (t: string | null | undefined) => humanize(t, names);
   // Plain words instead of the AI's shorthand; cards that came back empty are hidden.
@@ -230,8 +239,15 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
                 <RecsSummary recs={recs} accepted={decisions.length} kwStats={kwStats} filter={typeFilter} setFilter={setTypeFilter} cid={cid} />
                 <RecsByHub recs={typeFilter ? recs.filter((r) => r.type === typeFilter || (typeFilter === "new_page" && r.actions.some((a) => !a.page_url))) : recs} hubOrder={(analysis?.hierarchy?.hubs || []).map((h) => h.name)} selection={selection}
                   onToggle={(r) => onSelect(selection?.key === r.key ? null : { key: r.key, keywords: r.keywords })}
-                  renderCards={renderCards} pageOptions={pageOptions} onAsk={askAbout} kwStats={kwStats}
-                  onAccept={async (r, p) => { await api.acceptStructureDecision(cid, r, { ...p, color: nextColor }); qc.invalidateQueries({ queryKey: ["structure-decisions", cid] }); qc.invalidateQueries({ queryKey: ["kw-targets", cid] }); onSelect(null); }} />
+                  renderCards={renderCards} pageOptions={pageOptions} onAsk={askAbout} kwStats={kwStats} {...detailProps}
+                  onAccept={async (r, p) => {
+                    // The approval keeps everything: links, titles/meta and heading outlines are prepared first if missing.
+                    let full = r;
+                    if (!r.details) { try { full = { ...r, details: await genDetails(r) }; } catch (e) { throw new Error(`לא הצלחתי להכין קישורים פנימיים וכותרות להמלצה (${(e as Error).message}). נסה שוב.`); } }
+                    await api.acceptStructureDecision(cid, full, { ...p, color: nextColor, kwStat: (k) => { const s = kwStats(k); return { impressions: s.impressions, position: s.position ?? null }; } });
+                    ["structure-decisions", "kw-targets", "recs", "tasks"].forEach((k) => qc.invalidateQueries({ queryKey: [k, cid] }));
+                    onSelect(null);
+                  }} />
                 </>
               )
             )}
@@ -365,7 +381,73 @@ type CardProps = {
   onAccept: (r: StructureRec, p: { actions: StructureAction[]; mode: "full" | "partial" | "note"; note: string | null }) => Promise<void>;
   onAsk: (r: StructureRec) => void;
   kwStats: (keyword: string) => KwStat;
+  onDetails: (r: StructureRec) => Promise<void>;
+  linkApproved: (r: StructureRec, l: RecLink) => boolean;
+  onApproveLink: (r: StructureRec, l: RecLink) => Promise<void>;
 };
+
+/** Internal links to add (table, approve each one) + better titles/meta + heading outlines, for one recommendation. */
+function RecDetailsBlock({ rec, onDetails, linkApproved, onApproveLink }: { rec: StructureRec } & Pick<CardProps, "onDetails" | "linkApproved" | "onApproveLink">) {
+  const [open, setOpen] = useState(true);
+  const gen = useMutation({ mutationFn: () => onDetails(rec) });
+  const appr = useMutation({ mutationFn: (l: RecLink) => onApproveLink(rec, l) });
+  const d = rec.details;
+  if (!d) return (
+    <div className="mt-2 border border-dashed border-indigo-300 bg-indigo-50/40 rounded-lg p-2 text-sm flex items-center gap-2 flex-wrap">
+      <Link2 size={15} className="text-indigo-600" />
+      <span className="text-indigo-900">קישורים פנימיים, כותרות ותיאורי META ומבנה כותרות לעמודים — עוד לא הוכנו להמלצה הזו.</span>
+      <button className="btn-secondary text-xs py-1 px-2" onClick={() => gen.mutate()} disabled={gen.isPending}>
+        {gen.isPending ? <><Loader2 size={13} className="animate-spin" /> מכין (כחצי דקה)…</> : "הכן עכשיו"}
+      </button>
+      {gen.isError && <span className="text-rose-600 text-xs">{(gen.error as Error).message}</span>}
+    </div>
+  );
+  const approvedN = d.links.filter((l) => linkApproved(rec, l)).length;
+  return (
+    <div className="mt-2 border border-indigo-200 rounded-lg overflow-hidden">
+      <button className="w-full flex items-center justify-between gap-2 px-3 py-2 bg-indigo-50 text-right" onClick={() => setOpen((o) => !o)}>
+        <span className="text-sm font-semibold text-indigo-900 inline-flex items-center gap-1.5"><Link2 size={15} /> קישורים פנימיים ({d.links.length}{approvedN ? ", " + approvedN + " אושרו" : ""}) · כותרות ותיאורי META ({d.meta.length})</span>
+        {open ? <ChevronUp size={16} className="text-indigo-400" /> : <ChevronDown size={16} className="text-indigo-400" />}
+      </button>
+      {open && (
+        <div className="p-3 space-y-4 bg-white">
+          <div>
+            <div className="text-sm font-semibold text-slate-800">קישורים פנימיים שכדאי להוסיף באתר</div>
+            <p className="text-xs text-slate-500 mb-1.5">כל קישור מחזק את עמוד היעד במילה שבעוגן. "אשר קישור פנימי" מעביר אותו מיד להצעות שיפור תוכן; אישור ההמלצה כולה מאשר גם את שאר הקישורים.</p>
+            {d.links.length ? (
+              <LinksTable links={d.links} action={(l) => linkApproved(rec, l)
+                ? <span className="text-xs text-emerald-700 inline-flex items-center gap-1"><CheckCircle2 size={13} /> אושר</span>
+                : <button className="btn-secondary text-xs py-1 px-2" onClick={() => appr.mutate(l)} disabled={appr.isPending}>
+                    {appr.isPending && appr.variables === l ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} אשר קישור פנימי
+                  </button>} />
+            ) : <p className="text-xs text-slate-400">לא נמצאו קישורים שכדאי להוסיף.</p>}
+            {appr.isError && <div className="text-xs text-rose-600 mt-1">{(appr.error as Error).message}</div>}
+          </div>
+          {d.meta.length > 0 && (
+            <div>
+              <div className="text-sm font-semibold text-slate-800 mb-1">כותרת (title) ותיאור META מומלצים — לפי כוונת הגולש, כדי להגדיל הקלקות</div>
+              <MetaTable metas={d.meta} />
+            </div>
+          )}
+          {d.outlines.length > 0 && (
+            <details className="text-sm">
+              <summary className="cursor-pointer font-semibold text-slate-800">מבנה כותרות (H1 / H2 / H3) לעמודי התוכן ({d.outlines.length})</summary>
+              {d.outlines.map((o, i) => (
+                <div key={i} className="mt-2 border border-slate-100 rounded p-2">
+                  <div className="text-xs text-slate-500">{o.page_label}</div>
+                  <div><b>H1:</b> {o.h1}</div>
+                  {o.sections.map((s, j) => <div key={j} className="mr-3">H2: {s.h2}{s.h3.length ? <span className="text-slate-500"> — H3: {s.h3.join(" · ")}</span> : null}</div>)}
+                  {o.must_include.length > 0 && <div className="text-xs text-slate-600 mt-1">חייב לכלול: {o.must_include.join(" · ")}</div>}
+                </div>
+              ))}
+            </details>
+          )}
+          <button className="text-xs text-slate-500 hover:underline" onClick={() => gen.mutate()} disabled={gen.isPending}>{gen.isPending ? "מכין מחדש…" : "הכן מחדש"}</button>
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** Recommendations grouped by the parent page they belong to (in site-map order). */
 function RecsByHub({ recs, hubOrder, selection, ...cardProps }: { recs: StructureRec[]; hubOrder: string[]; selection: Selection } & CardProps) {
@@ -432,7 +514,7 @@ function ActionList({ actions, keywords, kwStats }: { actions: StructureAction[]
   );
 }
 
-function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, onAsk, kwStats, impr }: { rec: StructureRec; selected: boolean; impr: number } & CardProps) {
+function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, onAsk, kwStats, impr, onDetails, linkApproved, onApproveLink }: { rec: StructureRec; selected: boolean; impr: number } & CardProps) {
   const [mode, setMode] = useState<null | "partial" | "note">(null);
   const [note, setNote] = useState("");
   const SKIP = "__skip__", NEW = "__new__";
@@ -461,13 +543,19 @@ function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, 
       {rec.explanation && <Md text={rec.explanation} className="mt-1" />}
       {rec.new_page_title && <div className="text-sm text-violet-700 mt-1"><b>שם מוצע לעמוד החדש:</b> {rec.new_page_title}</div>}
       <div className="mt-2"><ActionList actions={rec.actions} keywords={rec.keywords} kwStats={kwStats} /></div>
+      <RecDetailsBlock rec={rec} onDetails={onDetails} linkApproved={linkApproved} onApproveLink={onApproveLink} />
 
       <div className="flex flex-wrap gap-3 mt-2">
         <button className="text-sm font-medium inline-flex items-center gap-1 text-amber-700 hover:underline" onClick={() => onToggle(rec)}>
           {selected ? <EyeOff size={14} /> : <Eye size={14} />} {selected ? "סגור" : `שיקולים, מילים ועמודים (${rec.keywords.length})`}
         </button>
         <button className="text-sm inline-flex items-center gap-1 text-brand-700 hover:underline" onClick={() => onAsk(rec)}><MessageCircle size={14} /> שאל על ההמלצה בשיחה</button>
+        <button className="btn-primary text-sm py-1 px-3" disabled={save.isPending} onClick={() => save.mutate({ actions: rec.actions, mode: "full", note: null })}
+          title="שומר את כל ההמלצה (מה עושים, מילים, עמודים, כוונת משתמש, קישורים, כותרות) ומעביר אותה מפורטת להצעות שיפור תוכן">
+          {save.isPending ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} {save.isPending ? (rec.details ? "מאשר…" : "מכין פירוט מלא ומאשר…") : "אשר המלצה"}
+        </button>
       </div>
+      {save.isError && !selected && <div className="text-sm text-rose-600 mt-1">שגיאה: {(save.error as Error).message}</div>}
 
       {selected && (
         <div className="mt-3 space-y-3">
@@ -488,7 +576,7 @@ function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, 
 
           <div className="flex flex-wrap gap-2">
             <button className="btn-primary text-sm" disabled={save.isPending} onClick={() => save.mutate({ actions: rec.actions, mode: "full", note: null })}>
-              {save.isPending && !mode ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} קבל את ההמלצה
+              {save.isPending && !mode ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} אשר המלצה
             </button>
             <button className={`btn-secondary text-sm ${mode === "partial" ? "ring-2 ring-amber-300" : ""}`} onClick={() => setMode(mode === "partial" ? null : "partial")}><PencilLine size={14} /> קבל חלקית עם שינויים</button>
             <button className={`btn-secondary text-sm ${mode === "note" ? "ring-2 ring-amber-300" : ""}`} onClick={() => setMode(mode === "note" ? null : "note")}><StickyNote size={14} /> קבל עם הערה</button>
@@ -548,7 +636,7 @@ function RecsSummary({ recs, accepted, kwStats, filter, setFilter, cid }: { recs
         <div className="border border-slate-200 rounded-lg p-2"><div className="text-xs text-slate-500">המלצות פתוחות</div><div className="text-xl font-bold">{recs.length}</div><div className="text-xs text-rose-600">{high} בעדיפות גבוהה</div></div>
         <div className="border border-slate-200 rounded-lg p-2"><div className="text-xs text-slate-500">מילות מפתח בהמלצות</div><div className="text-xl font-bold">{kws.size}</div></div>
         <div className="border border-slate-200 rounded-lg p-2"><div className="text-xs text-slate-500" title="סכום החשיפות של כל המילים שבהמלצות">חשיפות מצטברות בהמלצות</div><div className="text-xl font-bold">{impr.toLocaleString("he-IL")}</div></div>
-        <div className="border border-emerald-200 bg-emerald-50 rounded-lg p-2"><div className="text-xs text-emerald-700">אושרו (עברו למשימות)</div><div className="text-xl font-bold text-emerald-800">{accepted}</div><Link to={`/clients/${cid}/tasks`} className="text-xs text-emerald-700 hover:underline">לתכנית העבודה ←</Link></div>
+        <div className="border border-emerald-200 bg-emerald-50 rounded-lg p-2"><div className="text-xs text-emerald-700">אושרו (עברו להצעות שיפור תוכן)</div><div className="text-xl font-bold text-emerald-800">{accepted}</div><Link to={`/clients/${cid}/engine`} className="text-xs text-emerald-700 hover:underline">להצעות שיפור תוכן ←</Link></div>
       </div>
       <div className="flex flex-wrap gap-1.5 items-center">
         <span className="text-xs text-slate-500">סנן לפי מה צריך לעשות:</span>
@@ -558,7 +646,7 @@ function RecsSummary({ recs, accepted, kwStats, filter, setFilter, cid }: { recs
         ))}
       </div>
       <div className="text-xs text-slate-500 bg-slate-50 rounded-lg px-3 py-1.5">
-        <b>איך מתקדמים:</b> 1. פותחים המלצה ("שיקולים, מילים ועמודים") · 2. "קבל את ההמלצה" (או חלקית / עם הערה) · 3. ההחלטה נכנסת כמשימה לתכנית העבודה. ההמלצות מסודרות לפי עדיפות ואז לפי כמות החשיפות.
+        <b>איך מתקדמים:</b> 1. קוראים את ההמלצה, הקישורים הפנימיים והכותרות · 2. "אשר המלצה" (או חלקית / עם הערה, בתוך "שיקולים, מילים ועמודים") · 3. ההמלצה נשמרת מפורטת בהצעות שיפור תוכן, מחולקת למחלקות · 4. "בנה תכנית מחדש" בתכנית העבודה מכניס אותה למשימות. ההמלצות מסודרות לפי עדיפות ואז לפי כמות החשיפות.
       </div>
     </div>
   );

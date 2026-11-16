@@ -2,6 +2,7 @@
  * POST { client_id, title, html, excerpt?, keyword?, image_query?, proposal_id? }
  * #1a: publish an article the team edited manually after "צור דוגמה" — exactly as given,
  * without regenerating it. Lets the user add their own text before publishing.
+ * rev: 2026-11-16a (writer follows the approved recommendation writing guide + word count; page rewrites become drafts)
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { requireTeamMember } from "../_shared/supabase.ts";

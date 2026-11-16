@@ -87,6 +87,30 @@ export interface Task {
   page_url: string | null;
 }
 
+/** Everything needed to do one approved job: the writing guide for content pages, or the link / meta. */
+export interface WritingGuide {
+  kind: "new_page" | "rewrite" | "link" | "meta" | "merge" | "structure";
+  rec_title: string;              // the approved structure recommendation
+  approved_at: string;
+  target_url: string | null;
+  page_label: string;
+  main_keyword: string | null;
+  summary: string;                // what to do and why
+  why: string;                    // bottom line
+  intent: string;                 // what searchers want
+  intent_detail: string;          // detailed user-intent analysis of the group
+  extra_steps: string;
+  facts: string[];
+  risks: string;
+  keywords: { term: string; impressions: number; position: number | null }[];
+  outline: RecOutline | null;
+  links_out: RecLink[];           // links to put in this page / article
+  links_in: RecLink[];            // links other pages should add to this page
+  meta: RecMeta | null;
+  link?: RecLink;
+  note: string | null;            // team note on approval
+}
+
 export interface SuggestionAttachment {
   name: string;
   path: string;
@@ -653,7 +677,7 @@ export async function updateClientForumPrefs(clientId: number, prefs: string): P
 }
 
 // ===== Unified recommendation engine =====
-export type RecType = "title_meta" | "improve_page" | "add_keywords" | "new_content" | "cannibalization" | "internal_link" | "performance_drop" | "technical";
+export type RecType = "title_meta" | "improve_page" | "add_keywords" | "new_content" | "cannibalization" | "internal_link" | "performance_drop" | "technical" | "site_structure";
 export type RecStatus = "pending" | "applied" | "ignored" | "done";
 export interface Recommendation {
   id: number;
@@ -677,6 +701,12 @@ export interface Recommendation {
   applied_at: string | null;
   clicks_before: number | null;
   created_at: string;
+  decision_id: number | null;
+  rec_key: string | null;
+  keywords: string[];
+  brief: WritingGuide | null;
+  approved_at: string | null;
+  blog_post_id: number | null;
 }
 
 export async function generateRecommendations(clientId: number, months: 3 | 6 | 12): Promise<{ count: number; months: number }> {
@@ -1100,6 +1130,10 @@ export interface ClientWordpress {
 }
 export interface BlogPost {
   id: number;
+  rec_id: number | null;
+  brief: WritingGuide | null;
+  word_count: number | null;
+  target_url: string | null;
   client_id: number;
   title: string;
   keyword: string | null;
@@ -1173,8 +1207,8 @@ export async function publishBlogNow(clientId: number): Promise<{ title: string;
 /** Generate a SAMPLE article draft (no publishing). Returns the title + a preview. */
 export interface InternalLink { url: string; anchor?: string }
 
-export async function sampleBlog(clientId: number, keyword?: string, sources?: string[], modification?: string, internalLinks?: InternalLink[]): Promise<{ title: string; keyword: string; preview?: string; body?: string; excerpt?: string; image?: boolean }> {
-  return await invokeFn("blog-publish", { client_id: clientId, dry_run: true, keyword: keyword || undefined, sources: sources && sources.length ? sources : undefined, modification: modification || undefined, internal_links: internalLinks && internalLinks.length ? internalLinks : undefined });
+export async function sampleBlog(clientId: number, keyword?: string, sources?: string[], modification?: string, internalLinks?: InternalLink[], proposalId?: number): Promise<{ title: string; keyword: string; preview?: string; body?: string; excerpt?: string; image?: boolean }> {
+  return await invokeFn("blog-publish", { client_id: clientId, dry_run: true, keyword: keyword || undefined, sources: sources && sources.length ? sources : undefined, modification: modification || undefined, internal_links: internalLinks && internalLinks.length ? internalLinks : undefined, proposal_id: proposalId || undefined });
 }
 
 /** #1a: publish an article the team edited manually (exact title/body), without regenerating. */
@@ -1902,6 +1936,17 @@ export interface StructureRec {
   intent_analysis?: string;
   hub?: string;
   considerations?: StructureConsiderations;
+  details?: RecDetails;
+}
+export interface RecLink { reason: string; from_url: string | null; from_label: string; to_url: string | null; to_label: string; anchor: string; existing_text: string; new_text: string }
+export interface RecMeta { page_url: string | null; page_label: string; current_title: string; current_meta: string; new_title: string; new_meta: string; why: string }
+export interface RecOutline { page_url: string | null; page_label: string; h1: string; sections: { h2: string; h3: string[] }[]; must_include: string[] }
+export interface RecDetails { links: RecLink[]; meta: RecMeta[]; outlines: RecOutline[]; at: string }
+export const linkKey = (l: RecLink) => `${l.from_url || ""}|${l.to_url || "new"}|${l.anchor}`;
+/** Internal links + title/meta + heading outlines for one recommendation (generated once, saved on it). */
+export async function structureRecDetails(clientId: number, from: string, to: string, rec: StructureRec): Promise<RecDetails> {
+  const r = await invokeFn("structure-chat", { client_id: clientId, from, to, action: "rec_details", rec_key: rec.key, rec });
+  return r.details as RecDetails;
 }
 export interface StructureConsiderations {
   facts: string[]; intent: string; options: { option: string; pros: string; cons: string; chosen: boolean }[]; risks: string; why: string;
@@ -1928,6 +1973,7 @@ export interface StructureDecision {
   color: number; prev_targets: any[]; task_ids: number[]; created_at: string;
   intent_analysis: string | null; extra_steps: string | null; new_page_title: string | null;
   considerations: StructureConsiderations | null; hub: string | null;
+  internal_links: RecLink[] | null; meta_suggestions: RecMeta[] | null; outlines: RecOutline[] | null; rec_snapshot: any;
 }
 export async function getStructureAnalysis(clientId: number): Promise<StructureAnalysis | null> {
   const { data, error } = await supabase.from("structure_ai_analysis").select("*").eq("client_id", clientId).maybeSingle();
@@ -1943,19 +1989,104 @@ export async function listStructureDecisions(clientId: number): Promise<Structur
   return (data || []) as StructureDecision[];
 }
 const pathOf = (u: string) => { try { return decodeURIComponent(u.replace(/^https?:\/\/[^/]+/, "")) || u; } catch { return u; } };
-/** Accept an AI recommendation: snapshot the current targets, apply the chosen keyword→page
- *  actions, record the decision and open a work-plan task for it. Undo restores the snapshot. */
-export async function acceptStructureDecision(clientId: number, rec: StructureRec, p: { actions: StructureAction[]; mode: "full" | "partial" | "note"; note: string | null; color: number }): Promise<void> {
+export type KwStatFn = (keyword: string) => { impressions: number; position: number | null };
+const normUrl = (u: string | null | undefined) => (u || "").replace(/\/+$/, "").toLowerCase();
+/** Split an approved recommendation into concrete jobs, by department ("הצעות שיפור תוכן"). */
+function recJobs(clientId: number, rec: StructureRec, actions: StructureAction[], d: RecDetails | undefined, note: string | null, kwStat: KwStatFn, skipLinks: Set<string>) {
+  const now = new Date().toISOString();
+  const pri = rec.priority || "medium";
+  const c = rec.considerations;
+  const links = d?.links || [], metas = d?.meta || [], outlines = d?.outlines || [];
+  const kwList = (kws: string[]) => kws.map((k) => ({ term: k, impressions: kwStat(k).impressions || 0, position: kwStat(k).position ?? null })).sort((a, b) => b.impressions - a.impressions);
+  const base = (kind: WritingGuide["kind"], target: string | null, label: string, kws: string[]): WritingGuide => ({
+    kind, rec_title: rec.title, approved_at: now, target_url: target, page_label: label, main_keyword: kwList(kws)[0]?.term || null,
+    summary: rec.explanation || "", why: c?.why || "", intent: c?.intent || "", intent_detail: rec.intent_analysis || "", extra_steps: rec.extra_steps || "",
+    facts: c?.facts || [], risks: c?.risks || "", keywords: kwList(kws), outline: null, links_out: [], links_in: [], meta: null, note,
+  });
+  const rows: any[] = [];
+  const row = (type: RecType, title: string, page: string | null, kws: string[], action: string, brief: WritingGuide, effort: string) => rows.push({
+    client_id: clientId, type, source: "structure", page, keyword: brief.main_keyword, keywords: kws, title: title.slice(0, 300),
+    opportunity: c?.why || rec.explanation || null, whats_missing: null, action, potential: pri, est_visits: 0, effort, confidence: "high",
+    score: (pri === "high" ? 3 : pri === "medium" ? 2 : 1) * 1000 + brief.keywords.reduce((n, k) => n + k.impressions, 0) / 100,
+    status: "pending", rec_key: rec.key, brief, approved_at: now, dedupe_key: `${rec.key}|${type}|${page || ""}|${title}`.slice(0, 500),
+  });
+  const kwLine = (b: WritingGuide) => b.keywords.map((k) => `${k.term} (${k.impressions} חשיפות${k.position ? `, מיקום ${k.position}` : ""})`).join(", ");
+  // Content pages: one job per page that gets keywords (new page / existing page to strengthen)
+  const groups = new Map<string, string[]>();
+  for (const a of actions) { const g = a.page_url || "__new__"; groups.set(g, [...(groups.get(g) || []), a.keyword]); }
+  for (const [g, kws] of groups) {
+    const isNew = g === "__new__";
+    const url = isNew ? null : g;
+    const label = isNew ? `עמוד חדש: ${rec.new_page_title || kws[0]}` : pathOf(g);
+    const b = base(isNew ? "new_page" : "rewrite", url, label, kws);
+    b.outline = outlines.find((o) => (isNew ? !o.page_url : normUrl(o.page_url) === normUrl(url))) || null;
+    b.links_out = links.filter((l) => !isNew && normUrl(l.from_url) === normUrl(url));
+    b.links_in = links.filter((l) => (isNew ? !l.to_url : normUrl(l.to_url) === normUrl(url)));
+    b.meta = metas.find((m) => (isNew ? !m.page_url : normUrl(m.page_url) === normUrl(url))) || null;
+    const action = isNew
+      ? `לכתוב עמוד חדש "${rec.new_page_title || kws[0]}" שמרכז את המילים: ${kwLine(b)}.${b.outline?.h1 ? ` H1: ${b.outline.h1}.` : ""}`
+      : `לחזק את העמוד ${label} כך שיענה במלואו על המילים: ${kwLine(b)}.${rec.extra_steps ? `\n${rec.extra_steps}` : ""}`;
+    row(isNew ? "new_content" : "improve_page", isNew ? `ליצור עמוד חדש: ${rec.new_page_title || kws[0]}` : `לחזק את העמוד ${label}`, url, kws, action, b, isNew ? "high" : "medium");
+  }
+  // Merge / move keywords between competing pages
+  if (rec.type === "cannibalization" || rec.type === "relocate") {
+    const b = base("merge", rec.pages[0] || null, rec.pages.map(pathOf).join(" + "), rec.keywords);
+    row("cannibalization", rec.type === "cannibalization" ? `למנוע תחרות בין עמודים: ${rec.title}` : `להעביר מילים לעמוד המתאים: ${rec.title}`, rec.pages[0] || null, rec.keywords,
+      [rec.explanation, rec.extra_steps].filter(Boolean).join("\n"), b, "medium");
+  }
+  // Site structure / navigation (nothing page-specific to write)
+  if (rec.type === "site_strategy" || (!actions.length && rec.type !== "cannibalization" && rec.type !== "relocate")) {
+    const b = base("structure", rec.pages[0] || null, rec.pages.length ? rec.pages.map(pathOf).join(" + ") : "האתר כולו", rec.keywords);
+    row("site_structure", rec.title, rec.pages[0] || null, rec.keywords, [rec.explanation, rec.extra_steps].filter(Boolean).join("\n"), b, "medium");
+  }
+  // Titles and meta descriptions of existing pages (a new page carries its own in its writing guide)
+  for (const m of metas.filter((m) => m.page_url)) {
+    const b = base("meta", m.page_url, m.page_label, rec.keywords.filter((k) => actions.some((a) => a.keyword === k && normUrl(a.page_url) === normUrl(m.page_url))));
+    b.meta = m;
+    row("title_meta", `לעדכן כותרת ותיאור META: ${m.page_label}`, m.page_url, b.keywords.map((k) => k.term),
+      `כותרת (title) חדשה: ${m.new_title}\nתיאור מטא חדש: ${m.new_meta}${m.current_title ? `\n(היום: ${m.current_title} | ${m.current_meta || "אין תיאור"})` : ""}\nלמה: ${m.why}`, b, "low");
+  }
+  // Internal links (each its own job)
+  for (const l of links) {
+    if (skipLinks.has(linkKey(l))) continue;
+    rows.push(linkRow(clientId, rec, l, now, note));
+  }
+  return rows;
+}
+function linkRow(clientId: number, rec: StructureRec, l: RecLink, now: string, note: string | null) {
+  const brief: WritingGuide = {
+    kind: "link", rec_title: rec.title, approved_at: now, target_url: l.to_url, page_label: l.from_label, main_keyword: l.anchor, summary: l.reason, why: rec.considerations?.why || "",
+    intent: "", intent_detail: "", extra_steps: "", facts: [], risks: "", keywords: [], outline: null, links_out: [l], links_in: [], meta: null, link: l, note,
+  };
+  return {
+    client_id: clientId, type: "internal_link", source: "structure", page: l.from_url, keyword: l.anchor, keywords: [l.anchor],
+    title: `קישור פנימי: ${l.from_label} ← ${l.to_label}`.slice(0, 300), opportunity: l.reason, whats_missing: null,
+    action: `בעמוד ${l.from_label} להוסיף קישור אל ${l.to_label} על טקסט העוגן "${l.anchor}".\n${l.existing_text ? `במשפט הקיים: "${l.existing_text}"` : `להוסיף את המשפט: "${l.new_text}"`}`,
+    potential: rec.priority || "medium", est_visits: 0, effort: "low", confidence: "high", score: 500, status: "pending",
+    rec_key: rec.key, brief, approved_at: now, dedupe_key: `${rec.key}|link|${linkKey(l)}`.slice(0, 500),
+  };
+}
+/** Approve one internal link from a recommendation's table (before / without approving the whole recommendation). */
+export async function approveInternalLink(clientId: number, rec: StructureRec, l: RecLink): Promise<void> {
+  const { error } = await supabase.from("recommendations").insert(linkRow(clientId, rec, l, new Date().toISOString(), null));
+  if (error) throw error;
+}
+/** Accept an AI recommendation: snapshot the current targets, apply the chosen keyword→page actions, keep the
+ *  full recommendation with the decision, and split it into jobs in "הצעות שיפור תוכן" (by department).
+ *  The work plan is built from those jobs. Undo restores the snapshot and removes the open jobs. */
+export async function acceptStructureDecision(clientId: number, rec: StructureRec, p: { actions: StructureAction[]; mode: "full" | "partial" | "note"; note: string | null; color: number; kwStat?: KwStatFn }): Promise<void> {
   const kws = p.actions.map((a) => a.keyword);
   const { data: prev, error: e1 } = kws.length ? await supabase.from("keyword_targets").select("*").eq("client_id", clientId).in("keyword", kws) : { data: [], error: null };
   if (e1) throw e1;
   const prevBy = new Map((prev || []).map((r: any) => [r.keyword, r]));
   const prev_targets = kws.map((k) => prevBy.get(k) || { keyword: k, missing: true });
+  const d = rec.details;
   const { data: dec, error: e2 } = await supabase.from("structure_decisions").insert({
     client_id: clientId, rec_key: rec.key, rec_type: rec.type, title: rec.title, explanation: rec.explanation,
     keywords: rec.keywords, pages: rec.pages, actions: p.actions, accept_mode: p.mode, note: p.note, color: p.color, prev_targets,
     intent_analysis: rec.intent_analysis || null, extra_steps: rec.extra_steps || null, new_page_title: rec.new_page_title || null,
     considerations: rec.considerations || null, hub: rec.hub || null,
+    internal_links: d?.links || null, meta_suggestions: d?.meta || null, outlines: d?.outlines || null, rec_snapshot: rec,
   }).select().single();
   if (e2) throw e2;
   for (const a of p.actions) {
@@ -1966,28 +2097,15 @@ export async function acceptStructureDecision(clientId: number, rec: StructureRe
     }, { onConflict: "client_id,keyword" });
     if (error) throw error;
   }
-  const lines = [
-    rec.explanation ? `למה: ${rec.explanation}` : "",
-    p.actions.length ? `שיוכים שבוצעו:\n${p.actions.map((a) => `• ${a.keyword} ← ${a.page_url ? pathOf(a.page_url) : (rec.new_page_title ? `עמוד חדש: ${rec.new_page_title}` : "עמוד חדש")}`).join("\n")}` : "",
-    rec.considerations?.why ? `למה בחרנו בדרך הזו: ${rec.considerations.why}` : "",
-    rec.considerations?.risks ? `סיכונים: ${rec.considerations.risks}` : "",
-    rec.extra_steps ? `צעדים נוספים: ${rec.extra_steps}` : "",
-    rec.intent_analysis ? `כוונת המשתמש (תקציר):
-${rec.intent_analysis.slice(0, 1500)}` : "",
-    p.note ? `הערת צוות: ${p.note}` : "",
-  ].filter(Boolean).join("\n\n");
-  const newPage = p.actions.some((a) => a.intent === "new_page");
-  const firstPage = p.actions.find((a) => a.page_url)?.page_url || rec.pages[0] || null;
-  const { data: task, error: e3 } = await supabase.from("tasks").insert({
-    client_id: clientId, title: `מבנה אתר: ${rec.title}`, details: lines, status: "open", source: "claude",
-    priority: rec.priority, category: "content", kind: "manual", source_type: "structure_decision", source_ref: `decision-${dec.id}`,
-    page_url: newPage ? null : firstPage,
-  }).select("id").single();
-  if (e3) throw e3;
-  await supabase.from("structure_decisions").update({ task_ids: [task.id] }).eq("id", dec.id);
+  // Links approved one by one earlier stay as they are (and get linked to the decision).
+  const { data: done } = await supabase.from("recommendations").select("id, brief").eq("client_id", clientId).eq("rec_key", rec.key).eq("type", "internal_link");
+  const skip = new Set(((done || []) as any[]).map((r) => (r.brief?.link ? linkKey(r.brief.link) : "")));
+  const rows = recJobs(clientId, rec, p.actions, d, p.note, p.kwStat || (() => ({ impressions: 0, position: null })), skip).map((r) => ({ ...r, decision_id: dec.id }));
+  if (rows.length) { const { error } = await supabase.from("recommendations").insert(rows); if (error) throw error; }
+  if (done?.length) await supabase.from("recommendations").update({ decision_id: dec.id }).in("id", (done as any[]).map((r) => r.id));
 }
 /** Undo a decision: restore each keyword's previous target (only where the decision's value is
- *  still in place), delete its open tasks, and remove the decision. */
+ *  still in place), remove its jobs that weren't done yet (and their open tasks), and remove the decision. */
 export async function undoStructureDecision(d: StructureDecision): Promise<void> {
   const kws = (d.actions || []).map((a) => a.keyword);
   const { data: cur } = kws.length ? await supabase.from("keyword_targets").select("*").eq("client_id", d.client_id).in("keyword", kws) : { data: [] };
@@ -2003,8 +2121,37 @@ export async function undoStructureDecision(d: StructureDecision): Promise<void>
       await supabase.from("keyword_targets").update({ page_url: p.page_url, intent: p.intent, status: p.status, notes: c.notes ?? p.notes, is_primary: p.is_primary, updated_at: new Date().toISOString() }).eq("id", c.id);
     }
   }
+  const { data: jobs } = await supabase.from("recommendations").select("id, status").eq("decision_id", d.id);
+  const open = ((jobs || []) as any[]).filter((j) => j.status === "pending").map((j) => String(j.id));
+  if (open.length) await supabase.from("tasks").delete().eq("source_type", "recommendation").in("source_ref", open).neq("status", "done");
   if (d.task_ids?.length) await supabase.from("tasks").delete().in("id", d.task_ids).neq("status", "done");
+  // Jobs already done stay (history); they just lose the link to the decision.
+  await supabase.from("recommendations").delete().eq("decision_id", d.id).eq("status", "pending");
+  await supabase.from("recommendations").update({ decision_id: null }).eq("decision_id", d.id);
   const { error } = await supabase.from("structure_decisions").delete().eq("id", d.id);
+  if (error) throw error;
+}
+/** "שלח לבלוג האוטומטי": a blog proposal carrying the job's full writing guide. */
+export async function sendRecToBlog(rec: Recommendation, wordCount?: number): Promise<number> {
+  const b = rec.brief;
+  const kw = b?.main_keyword || rec.keyword || rec.keywords?.[0] || rec.title;
+  const rewrite = b?.kind === "rewrite" ? (b.target_url || rec.page) : null;
+  const { data, error } = await supabase.from("blog_posts").insert({
+    client_id: rec.client_id, keyword: kw, status: "proposed", rec_id: rec.id, brief: b, word_count: wordCount || null, target_url: rewrite,
+    title: rewrite ? `שכתוב העמוד ${b?.page_label || rec.page}` : (b?.outline?.h1 || rec.title.replace(/^ליצור עמוד חדש:\s*/, "")),
+    reason: `מתוך ההמלצה שאושרה${b?.approved_at ? ` ב-${new Date(b.approved_at).toLocaleDateString("he-IL")}` : ""}: ${b?.rec_title || rec.title}\n${rec.action || ""}`,
+  }).select("id").single();
+  if (error) throw error;
+  await supabase.from("recommendations").update({ blog_post_id: data.id }).eq("id", rec.id);
+  return data.id;
+}
+export async function getRecommendation(id: number): Promise<Recommendation | null> {
+  const { data, error } = await supabase.from("recommendations").select("*").eq("id", id).maybeSingle();
+  if (error) throw error;
+  return data as Recommendation | null;
+}
+export async function setBlogWordCount(id: number, words: number | null): Promise<void> {
+  const { error } = await supabase.from("blog_posts").update({ word_count: words }).eq("id", id);
   if (error) throw error;
 }
 
