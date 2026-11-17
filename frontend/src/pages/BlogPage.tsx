@@ -68,8 +68,8 @@ function ProposalCard({ cid, p, client }: { cid: number; p: BlogPost; client?: {
   const qc = useQueryClient();
   const invalidate = () => ["wp", "blog-posts", "recs", "tasks"].forEach((k) => qc.invalidateQueries({ queryKey: [k, cid] }));
   const [modOpen, setModOpen] = useState(false);
-  const [words, setWords] = useState<number>(p.word_count || (p.brief ? 1200 : 900));
-  const saveWords = useMutation({ mutationFn: (w: number) => api.setBlogWordCount(p.id, w), onSuccess: invalidate });
+  const [words, setWords] = useState<number>(p.word_count || 0); // 0 = the writer's regular length
+  const saveWords = useMutation({ mutationFn: (w: number) => api.setBlogWordCount(p.id, w || null), onSuccess: invalidate });
   const [modText, setModText] = useState("");
   const [chatOpen, setChatOpen] = useState(false);
   const [chatSeed, setChatSeed] = useState<AssistantSeed | null>(null);
@@ -124,16 +124,17 @@ function ProposalCard({ cid, p, client }: { cid: number; p: BlogPost; client?: {
       {p.reason && <div className="text-sm text-slate-600 whitespace-pre-wrap mt-1">{p.reason}</div>}
 
       <div className="flex flex-wrap items-center gap-2 mt-3">
-        <button className="btn-secondary text-sm py-1.5" onClick={() => sample.mutate()} disabled={sample.isPending}>
+        <button className="btn-secondary text-sm py-1.5" onClick={() => sample.mutate()} disabled={sample.isPending || saveWords.isPending}>
           {sample.isPending ? <Loader2 size={15} className="animate-spin" /> : <Newspaper size={15} />} צור דוגמה
         </button>
-        <button className="btn-primary text-sm py-1.5" onClick={() => approve.mutate(undefined)} disabled={approve.isPending}>
+        <button className="btn-primary text-sm py-1.5" onClick={() => approve.mutate(undefined)} disabled={approve.isPending || saveWords.isPending}>
           {approve.isPending ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />} {approve.isPending ? (p.target_url ? "כותב טיוטה..." : "כותב ומפרסם...") : p.target_url ? "בצע (כתוב כטיוטה)" : "בצע (כתוב ופרסם)"}
         </button>
         <button className="btn-secondary text-sm py-1.5" onClick={() => setModOpen((o) => !o)}><Pencil size={15} /> בצע עם הערה</button>
         <label className="text-xs text-slate-500 inline-flex items-center gap-1" title="כמות המילים במאמר">אורך:
           <select className="input py-1 text-xs w-auto" value={words} onChange={(e) => { const w = Number(e.target.value); setWords(w); saveWords.mutate(w); }}>
-            {[...new Set([...WORD_OPTIONS, words])].sort((a, b) => a - b).map((w) => <option key={w} value={w}>{w} מילים</option>)}
+            <option value={0}>אורך רגיל</option>
+            {[...new Set([...WORD_OPTIONS, ...(words ? [words] : [])])].sort((a, b) => a - b).map((w) => <option key={w} value={w}>{w} מילים</option>)}
           </select>
         </label>
         <button className={`btn-secondary text-sm py-1.5 ${savedCount ? "text-brand-700 border-brand-200 bg-brand-50" : ""}`} onClick={() => setSrcOpen((o) => !o)}>

@@ -28,7 +28,7 @@ export default function StructureDecisionsList({ cid, rows, titleOf }: { cid: nu
   const [listOpen, setListOpen] = useState(true);
   const undo = useMutation({
     mutationFn: (d: StructureDecision) => api.undoStructureDecision(d),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["structure-decisions", cid] }); qc.invalidateQueries({ queryKey: ["kw-targets", cid] }); },
+    onSuccess: () => Promise.all(["structure-decisions", "kw-targets", "recs", "tasks", "blog-posts"].map((k) => qc.invalidateQueries({ queryKey: [k, cid] }))),
   });
   const pagesByKw = useMemo(() => {
     const m = new Map<string, KwPageRow[]>();
@@ -71,7 +71,7 @@ export default function StructureDecisionsList({ cid, rows, titleOf }: { cid: nu
                       </span>
                     </button>
                     <button className="text-xs text-slate-500 hover:text-rose-600 inline-flex items-center gap-1 shrink-0" disabled={undo.isPending}
-                      onClick={() => { if (confirm(`לבטל את ההחלטה "${d.title}"?\n\nשיוכי עמוד היעד יחזרו למצב שלפני ההחלטה, והמשימה הפתוחה שנוצרה לה תימחק.`)) undo.mutate(d); }}>
+                      onClick={() => { if (confirm(`לבטל את ההחלטה "${d.title}"?\n\nשיוכי עמוד היעד יחזרו למצב שלפני ההחלטה.\nכל מה שנוצר ממנה ועוד לא בוצע יימחק: ההצעות בהצעות שיפור תוכן (כולל קישורים שאושרו), המשימות הפתוחות בתכנית, והצעות מאמר שעוד לא נכתבו.\nמה שכבר בוצע נשאר.`)) undo.mutate(d); }}>
                       <Undo2 size={12} /> בטל החלטה
                     </button>
                   </div>

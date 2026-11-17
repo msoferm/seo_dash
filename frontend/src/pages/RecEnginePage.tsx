@@ -24,8 +24,10 @@ export const DEPT: { type: RecType; label: string; badge: string }[] = [
 const DEPT_BY = Object.fromEntries(DEPT.map((d) => [d.type, d])) as Record<string, (typeof DEPT)[number]>;
 const PRI = { high: ["עדיפות גבוהה", "bg-rose-50 text-rose-700"], medium: ["עדיפות בינונית", "bg-amber-50 text-amber-700"], low: ["עדיפות נמוכה", "bg-slate-100 text-slate-500"] } as const;
 const WRITES = new Set<RecType>(["new_content", "improve_page"]);
-const WP_APPLY = new Set<RecType>(["title_meta", "improve_page"]);
-export const WORD_OPTIONS = [600, 900, 1200, 1500, 2000, 2500];
+// Only the SEO title + meta description are written to the site from here (never the H1 or the content).
+const WP_APPLY = new Set<RecType>(["title_meta"]);
+// Longer than this can't be written in one go without being cut off.
+export const WORD_OPTIONS = [600, 900, 1200, 1500, 1800];
 const STATUS: { key: "pending" | "done" | "ignored" | "all"; label: string }[] = [
   { key: "pending", label: "ממתין לביצוע" }, { key: "done", label: "בוצע" }, { key: "ignored", label: "התעלמתי" }, { key: "all", label: "הכל" },
 ];
@@ -33,10 +35,11 @@ const fmt = (d: string | null | undefined) => (d ? new Date(d).toLocaleString("h
 
 function JobCard({ r, cid, label, onAsk }: { r: Recommendation; cid: number; label: (k: string) => string; onAsk: (r: Recommendation) => void }) {
   const qc = useQueryClient();
-  const inv = () => { qc.invalidateQueries({ queryKey: ["recs", cid] }); qc.invalidateQueries({ queryKey: ["tasks", cid] }); qc.invalidateQueries({ queryKey: ["blog-posts", cid] }); };
+  // Returned, so a button stays disabled until the fresh data is on screen (no second click on stale data).
+  const inv = () => Promise.all(["recs", "tasks", "blog-posts"].map((k) => qc.invalidateQueries({ queryKey: [k, cid] })));
   const [mod, setMod] = useState<string | null>(null);
   const [words, setWords] = useState(r.type === "new_content" ? 1200 : 900);
-  const apply = useMutation({ mutationFn: (m?: string) => api.applyRecommendation(r.id, m), onSuccess: () => { setMod(null); inv(); } });
+  const apply = useMutation({ mutationFn: (m?: string) => api.applyRecommendation(r.id, m), onSuccess: () => { setMod(null); return inv(); } });
   const status = useMutation({ mutationFn: (s: "done" | "ignored" | "pending") => api.setRecommendationStatus(r.id, s), onSuccess: inv });
   const blog = useMutation({ mutationFn: () => api.sendRecToBlog(r, words), onSuccess: inv });
   const d = DEPT_BY[r.type];
@@ -72,7 +75,7 @@ function JobCard({ r, cid, label, onAsk }: { r: Recommendation; cid: number; lab
       {g && (WRITES.has(r.type) || r.type === "cannibalization" || r.type === "site_structure") && (
         <div className="mt-3"><WritingGuideView g={g} title={WRITES.has(r.type) ? "מדריך כתיבה מלא" : "כל הפרטים"} defaultOpen={false} /></div>
       )}
-      {r.applied_note && <div className="mt-2 text-xs text-emerald-700 whitespace-pre-wrap">{r.applied_note}</div>}
+      {r.applied_note && <div className={`mt-2 text-xs whitespace-pre-wrap ${done ? "text-emerald-700" : "text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1.5"}`}>{r.applied_note}</div>}
 
       {r.status === "pending" && (
         <div className="flex items-center gap-2 flex-wrap mt-3">
@@ -87,12 +90,11 @@ function JobCard({ r, cid, label, onAsk }: { r: Recommendation; cid: number; lab
             </span>
           )}
           {WP_APPLY.has(r.type) && r.page && (
-            <button className={`${WRITES.has(r.type) ? "btn-secondary" : "btn-primary"} text-sm py-1.5`} onClick={() => apply.mutate(undefined)} disabled={apply.isPending} title="קלוד מעדכן את העמוד בוורדפרס (אפשר לשחזר מהגרסאות)">
-              {apply.isPending ? <Loader2 size={15} className="animate-spin" /> : <Wrench size={15} />} בצע באתר
+            <button className={`${WRITES.has(r.type) ? "btn-secondary" : "btn-primary"} text-sm py-1.5`} onClick={() => apply.mutate(undefined)} disabled={apply.isPending} title="מעדכן באתר רק את כותרת ה-SEO ואת תיאור המטא. כותרת העמוד (H1) והתוכן לא משתנים">
+              {apply.isPending ? <Loader2 size={15} className="animate-spin" /> : <Wrench size={15} />} עדכן באתר (כותרת SEO ותיאור)
             </button>
           )}
-          {WP_APPLY.has(r.type) && r.page && <button className="btn-secondary text-sm py-1.5" onClick={() => setMod(mod == null ? "" : null)}><Pencil size={15} /> בצע עם הערה</button>}
-          <button className="btn-secondary text-sm py-1.5" onClick={() => status.mutate("done")} title="סמן כבוצע (עשית את זה ידנית)"><CheckCheck size={15} /> בוצע</button>
+          <button className="btn-secondary text-sm py-1.5" disabled={status.isPending} onClick={() => status.mutate("done")} title="סמן כבוצע (עשית את זה ידנית)"><CheckCheck size={15} /> בוצע</button>
           <button className="btn-secondary text-sm py-1.5" onClick={() => onAsk(r)}><MessageCircle size={15} /> שאל</button>
           <button className="text-sm py-1.5 px-3 rounded-lg text-slate-500 hover:bg-slate-100 inline-flex items-center gap-1" onClick={() => status.mutate("ignored")}><EyeOff size={15} /> התעלם</button>
         </div>

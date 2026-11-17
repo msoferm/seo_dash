@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Sparkles, Loader2, Check, PencilLine, StickyNote, Eye, EyeOff, ExternalLink, CheckCircle2, Bot, Network, ListChecks, MessageCircle, FilePlus, ChevronDown, ChevronUp, PlayCircle, Link2 } from "lucide-react";
+import { Sparkles, Loader2, Check, PencilLine, StickyNote, Eye, EyeOff, ExternalLink, CheckCircle2, Bot, Network, ListChecks, MessageCircle, FilePlus, ChevronDown, ChevronUp, PlayCircle, Link2, Star, X, Plus } from "lucide-react";
 import * as api from "../api";
 import type { StructureAction, StructureDecision, StructureRec, StructureAnalysis, RecLink } from "../api";
 import { LinksTable, MetaTable } from "./WritingGuideView";
@@ -53,6 +53,22 @@ function unitLabel(a: StructureAnalysis | null | undefined, u: string): string {
   return `${h?.name || id}${p != null ? ` (חלק ${Number(p) + 1})` : ""}`;
 }
 type Tab = "map" | "recs" | "chat";
+
+/** Add a unit's recommendations to the list without repeating work: a keyword belongs to one recommendation
+ *  only (the first that claimed it), and a keyword-less structure recommendation about the same pages isn't repeated. */
+function mergeRecs(prev: StructureRec[], add: StructureRec[]): StructureRec[] {
+  const out = [...prev];
+  const owned = new Set(prev.flatMap((r) => r.keywords));
+  const sig = (r: StructureRec) => [...new Set(r.pages.map(normU))].sort().join("|");
+  for (const r of add) {
+    const kws = r.keywords.filter((k) => !owned.has(k));
+    if (r.keywords.length && !kws.length) continue;
+    if (!r.keywords.length && out.some((x) => !x.keywords.length && x.type === r.type && sig(x) && sig(x) === sig(r))) continue;
+    kws.forEach((k) => owned.add(k));
+    out.push(kws.length === r.keywords.length ? r : { ...r, keywords: kws, actions: r.actions.filter((a) => kws.includes(a.keyword)) });
+  }
+  return out;
+}
 
 /** "יועץ מבנה האתר": one tool for the combined analysis (site map + recommendations) and the chat.
  *  The analysis runs in stages: 1) every keyword → intent cluster, 2) hierarchical site map,
@@ -148,7 +164,7 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
       await pool(todo, async (u) => {
         try {
           const r = await api.runStructureStage(cid, from, to, "recs", u);
-          recs = [...recs, ...(r.recs || [])]; doneUnits.add(u); delete failed[u];
+          recs = mergeRecs(recs, r.recs || []); doneUnits.add(u); delete failed[u];
         } catch (e) { failed[u] = (e as Error).message || "שגיאה לא ידועה"; }
         await api.saveStructureRecs(cid, recs, { done_units: [...doneUnits], failed });
         setProg({ label, done: ++done, total });
@@ -156,7 +172,7 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
       if (siteTodo) {
         try {
           const r = await api.runStructureStage(cid, from, to, "recs", "SITE", recs.map((x) => x.title).filter(Boolean));
-          recs = [...recs, ...(r.recs || [])]; doneUnits.add("SITE");
+          recs = mergeRecs(recs, r.recs || []); doneUnits.add("SITE");
         } catch (e) { failed.SITE = (e as Error).message || "שגיאה לא ידועה"; }
         setProg({ label, done: ++done, total });
       }
@@ -200,6 +216,7 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
       {open && (
         <>
           <div className="mt-1"><SiteScanNote cid={cid} /></div>
+          <ServicePagesBox cid={cid} pageOptions={pageOptions} analysed={!!analysis?.hierarchy} />
           {prog && (
             <div className="mt-3 text-sm text-slate-600 bg-brand-50 border border-brand-100 rounded-lg px-3 py-2 flex items-center gap-2 flex-wrap">
               <Loader2 size={14} className="animate-spin shrink-0" /> {prog.label}{prog.total ? ` · ${prog.done}/${prog.total}` : ""}
@@ -263,6 +280,51 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
 }
 
 /** Stage 1+2 output: the hierarchical site map (parent → children) and every intent cluster. */
+/** The business's main service pages: found by their URL, corrected by the team. The analysis makes each one a
+ *  parent page and aims the recommendations at strengthening it. */
+function ServicePagesBox({ cid, pageOptions, analysed }: { cid: number; pageOptions: { url: string; label: string }[]; analysed: boolean }) {
+  const qc = useQueryClient();
+  const { data: client } = useQuery({ queryKey: ["client", cid], queryFn: () => api.getClient(cid), enabled: !!cid });
+  const [adding, setAdding] = useState(false);
+  const [changed, setChanged] = useState(false);
+  const set = useMutation({
+    mutationFn: (v: { url: string; on: boolean }) => api.setServicePage(client!, v.url, v.on),
+    onSuccess: () => { setChanged(true); setAdding(false); return qc.invalidateQueries({ queryKey: ["client", cid] }); },
+  });
+  if (!client) return null;
+  const urls = [...new Map([...pageOptions.map((p) => p.url), ...(client.key_pages?.include || [])].map((u) => [normU(u), u])).values()];
+  const list = urls.map((u) => ({ url: u, kind: api.servicePageKind(u, client.key_pages) })).filter((p) => p.kind);
+  const rest = pageOptions.filter((p) => !api.servicePageKind(p.url, client.key_pages));
+  return (
+    <div className="mt-2 border border-amber-200 bg-amber-50/60 rounded-lg px-3 py-2 text-sm">
+      <div className="flex items-center gap-2 flex-wrap">
+        <b className="text-amber-900 inline-flex items-center gap-1"><Star size={14} /> עמודי השירות הראשיים של העסק ({list.length})</b>
+        <span className="text-xs text-slate-600">הניתוח הופך כל אחד מהם לעמוד אב ומכוון את ההמלצות לחזק אותו. זוהו אוטומטית לפי הכתובת, ואפשר לתקן.</span>
+      </div>
+      <div className="flex flex-wrap gap-1.5 mt-2 items-center">
+        {list.length === 0 && <span className="text-xs text-rose-700">לא זוהו עמודי שירות. הוסף אותם ידנית כדי שהניתוח ייתן להם עדיפות.</span>}
+        {list.map((p) => (
+          <span key={p.url} className="bg-white border border-amber-200 rounded-full pr-2.5 pl-1 py-0.5 text-xs inline-flex items-center gap-1">
+            <a href={p.url} target="_blank" rel="noreferrer" className="text-sky-700 hover:underline">{decodePath(p.url)}</a>
+            {p.kind === "manual" && <span className="text-slate-400">(נוסף ידנית)</span>}
+            <button className="text-slate-400 hover:text-rose-600" title="לא עמוד שירות" disabled={set.isPending} onClick={() => set.mutate({ url: p.url, on: false })}><X size={12} /></button>
+          </span>
+        ))}
+        {adding ? (
+          <select className="input text-xs py-1 max-w-xs" defaultValue="" onChange={(e) => e.target.value && set.mutate({ url: e.target.value, on: true })}>
+            <option value="">בחר עמוד…</option>
+            {rest.map((p) => <option key={p.url} value={p.url}>{p.label}</option>)}
+          </select>
+        ) : (
+          <button className="text-xs text-amber-800 hover:underline inline-flex items-center gap-0.5" onClick={() => setAdding(true)}><Plus size={12} /> הוסף עמוד שירות</button>
+        )}
+      </div>
+      {set.isError && <div className="text-xs text-rose-700 mt-1">{(set.error as Error).message}</div>}
+      {changed && analysed && <div className="text-xs text-amber-800 mt-1.5">הרשימה השתנתה. לחץ "נתח מחדש" כדי שמפת האתר וההמלצות יתעדכנו בהתאם.</div>}
+    </div>
+  );
+}
+
 function SiteMapView({ cid, analysis, onSelect, selection, fix, pageKws, kwStats }: { cid: number; analysis: StructureAnalysis | null; onSelect: (s: Selection) => void; selection: Selection; fix: (t: string) => string; pageKws: (url: string) => PageKw[]; kwStats: (k: string) => KwStat }) {
   const [showClusters, setShowClusters] = useState(false);
   const qc = useQueryClient();
@@ -316,6 +378,7 @@ function SiteMapView({ cid, analysis, onSelect, selection, fix, pageKws, kwStats
             <div key={h.id} className="border border-slate-200 rounded-lg p-3">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="badge bg-brand-100 text-brand-800">עמוד אב</span>
+                {h.service && <span className="badge bg-amber-100 text-amber-800 inline-flex items-center gap-0.5"><Star size={11} /> עמוד שירות ראשי</span>}
                 <span className="font-semibold text-slate-900">{h.name}</span>
                 <PageRef url={h.page_url} title={h.new_title} />
                 <Ranking url={h.page_url} pageKws={pageKws} />

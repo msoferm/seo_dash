@@ -288,7 +288,7 @@ export default function TasksPage() {
         await syncSource(t, "open");
       }
     },
-    onSuccess: invalidate,
+    onSuccess: () => Promise.all(["tasks", "recs", "blog-posts"].map((k) => qc.invalidateQueries({ queryKey: [k, cid] }))),
   });
   const busyId = act.isPending ? (act.variables as any)?.t?.id : undefined;
   const previewId = preview.isPending ? (preview.variables as any)?.id : undefined;

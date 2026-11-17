@@ -112,3 +112,38 @@ export async function applyPageFix(cw: any, page: string, instruction: string): 
   }
   return { applied: true, note: `עודכן ואומת: ${verified.join(" + ")}${failed.length ? ` · לא אומת: ${failed.join(" + ")}` : ""}. ניתן לשחזר מהיסטוריית הגרסאות ב-WordPress.` };
 }
+
+const pathKeyOf = (u: string) => { try { return decodeURIComponent(new URL(u).pathname).replace(/\/+$/, "").toLowerCase(); } catch { return ""; } };
+
+/** Like resolveTarget, but only accepts the WordPress item whose public link IS the given page (two items can
+ *  share a slug, e.g. /services/x and /blog/x — a write must never land on the wrong one). */
+export async function resolveTargetExact(site: string, auth: string, pageUrl: string): Promise<{ type: "posts" | "pages"; id: number } | null> {
+  const want = pathKeyOf(pageUrl);
+  const slug = slugFromUrl(pageUrl);
+  if (!slug) {
+    const t = await resolveTarget(site, auth, pageUrl);
+    return t && want === "" ? t : null;
+  }
+  for (const type of ["pages", "posts"] as const) {
+    const r = await fetch(`${site}/wp-json/wp/v2/${type}?slug=${encodeURIComponent(slug)}&context=edit&_fields=id,link&per_page=20`, { headers: { Authorization: auth } });
+    if (!r.ok) continue;
+    const arr = await r.json();
+    const hit = (Array.isArray(arr) ? arr : []).find((p: any) => p?.id && pathKeyOf(String(p.link || "")) === want);
+    if (hit) return { type, id: hit.id };
+  }
+  return null;
+}
+
+/**
+ * Write ONLY the SEO title and meta description of a page (Yoast / RankMath fields, through the site plugin).
+ * The visible H1 (WordPress title) and the content are not touched. Without the plugin nothing is written.
+ */
+export async function applySeoMeta(cw: any, page: string, title: string | null, description: string | null): Promise<{ applied: boolean; note: string }> {
+  if (!hasBridge(cw)) return { applied: false, note: "כדי לעדכן כותרת SEO ותיאור מטא מהמערכת צריך את תוסף הגשר באתר. בלי התוסף: עדכן ידנית ב-Yoast/RankMath (הטקסט בכרטיס) וסמן \"בוצע\"." };
+  const site = normalizeSite(cw.site_url);
+  const auth = basicAuth(cw.username, cw.app_password);
+  const target = await resolveTargetExact(site, auth, page);
+  if (!target) return { applied: false, note: "לא מצאתי בוורדפרס עמוד שהכתובת שלו זהה לעמוד של ההצעה, אז לא שיניתי כלום. עדכן ידנית וסמן \"בוצע\"." };
+  await bridgeSetMeta(cw, target.id, title, description);
+  return { applied: true, note: `עודכנו ${[title ? "כותרת ה-SEO" : "", description ? "תיאור המטא" : ""].filter(Boolean).join(" ו")} בלבד. כותרת העמוד (H1) והתוכן לא שונו.` };
+}

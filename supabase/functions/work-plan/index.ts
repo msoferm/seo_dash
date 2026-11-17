@@ -12,7 +12,9 @@
  * rec_key, all statuses — done ones show as done), split by department. Other areas (technical audit issues,
  * speed, authority, conversions/UX) stay; content-type audit issues, the old keyword-target / user-intent /
  * FAQ content tasks are no longer added.
- * rev: 2026-11-16a
+ * The new plan is written first and the previous one removed only afterwards, so a failure never leaves the
+ * client without a plan.
+ * rev: 2026-11-17a
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { requireTeamMember } from "../_shared/supabase.ts";
@@ -52,7 +54,7 @@ interface Sub {
   key: string; pillar: string; kind: string; title: string; details: string;
   source_type: string; source_ref: string;
   month: number; priority: string; impact: string; effort: string; note: string | null;
-  writes_text?: boolean; page_url?: string | null; due_date?: string; status?: string;
+  writes_text?: boolean; page_url?: string | null; due_date?: string; status?: string; done_at?: string | null;
 }
 const WRITES_TEXT_REC = new Set(["new_content", "improve_page"]);
 
@@ -91,7 +93,7 @@ Deno.serve(async (req) => {
     if (!client) return errorResponse("לקוח לא נמצא", 404);
 
     const [recRes, auditRes, forumRes, prospectRes, pagesRes, convRes] = await Promise.all([
-      sb.from("recommendations").select("id, type, title, action, opportunity, potential, page, status, keywords, approved_at, brief").eq("client_id", client_id).not("rec_key", "is", null).order("score", { ascending: false }).limit(400),
+      sb.from("recommendations").select("id, type, title, action, opportunity, potential, page, status, keywords, approved_at, applied_at, brief").eq("client_id", client_id).not("rec_key", "is", null).order("score", { ascending: false }).limit(400),
       sb.from("audit_issues").select("id, issue, fix, severity, page").eq("client_id", client_id).eq("status", "pending").limit(15),
       sb.from("forum_leads").select("id").eq("client_id", client_id).eq("status", "new"),
       sb.from("link_prospects").select("id").eq("client_id", client_id).eq("status", "new"),
@@ -99,6 +101,8 @@ Deno.serve(async (req) => {
       sb.from("ga4_conversions").select("source, channel, conversions, sessions").eq("client_id", client_id).order("sessions", { ascending: false }).limit(6),
     ]);
 
+    // Never rebuild from a failed read — that would drop the approved items from the plan.
+    if (recRes.error) return errorResponse(`לא הצלחתי לקרוא את ההמלצות שאושרו, התכנית לא שונתה: ${recRes.error.message}`, 500);
     const recs = recRes.data || [], audits = auditRes.data || [], pages = pagesRes.data || [], conv = convRes.data || [];
     const forumNew = (forumRes.data || []).length, prospectNew = (prospectRes.data || []).length;
     const pagesNoFaq = pages.filter((p: any) => !p.has_faq).length;
@@ -127,7 +131,7 @@ Deno.serve(async (req) => {
         priority: r.potential && ["high", "medium", "low"].includes(r.potential) ? r.potential : "medium",
         impact: r.potential && ["high", "medium", "low"].includes(r.potential) ? r.potential : "medium",
         effort: r.type === "new_content" ? "high" : r.type === "title_meta" || r.type === "internal_link" ? "low" : "medium",
-        writes_text: WRITES_TEXT_REC.has(r.type), status: REC_STATUS[r.status] || "open",
+        writes_text: WRITES_TEXT_REC.has(r.type), status: REC_STATUS[r.status] || "open", done_at: r.applied_at || null,
       });
     }
     // Other areas from the other tabs (SEO tools etc.) — everything except content, which comes from approvals.
@@ -150,13 +154,18 @@ Deno.serve(async (req) => {
 
     // --- Compact scheduling pass with Claude (best-effort; defaults on failure) ---
     try {
-      const list = subs.filter((s) => (s.status || "open") === "open").map((s) => `${s.key} | ${s.pillar} | ${s.title}`).join("\n");
+      // Links and titles keep their fixed defaults (many small items); the rest is scheduled by the AI, bounded in size and time.
+      const list = subs.filter((s) => (s.status || "open") === "open" && s.pillar !== "links" && s.pillar !== "meta").slice(0, 120).map((s) => `${s.key} | ${s.pillar} | ${s.title}`).join("\n");
+      if (!list) throw new Error("nothing to schedule");
       const system =
         "אתה אסטרטג SEO. לפניך רשימת תתי-משימות (מפתח | עמוד-תווך | כותרת). שבץ כל אחת לתכנית 3 חודשים: " +
         "חודש 1 = ניצחונות מהירים + תשתית קריטית; חודש 2 = עומק תוכן ותוכן חדש; חודש 3 = סמכות והמרות. " +
         'החזר אך ורק JSON קומפקטי: {"schedule":{"<key>":{"month":1,"priority":"high|medium|low","impact":"high|medium|low","effort":"high|medium|low"}}}. ' +
         "התחל ישירות ב-{ ואל תוסיף טקסט.";
-      const resp = await callClaude({ model: DEFAULT_MODEL, max_tokens: 8000, system, messages: [{ role: "user", content: list }] });
+      const resp: any = await Promise.race([
+        callClaude({ model: DEFAULT_MODEL, max_tokens: 6000, system, messages: [{ role: "user", content: list }] }),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("schedule timeout")), 70000)),
+      ]);
       const parsed = extractJson(textOf(resp));
       const sched = parsed?.schedule || parsed || {};
       for (const s of subs) {
@@ -171,10 +180,16 @@ Deno.serve(async (req) => {
     } catch (_e) { /* keep deterministic defaults */ }
 
     // --- Spread across actual working dates over the 3 months ---
-    assignDueDates(subs);
+    assignDueDates(subs.filter((s) => (s.status || "open") === "open"));
 
     // --- Persist: replace previous generated plan ---
-    await sb.from("tasks").delete().eq("client_id", client_id).eq("source", "plan");
+    // The new plan is inserted first; the previous one is removed only after everything was written.
+    const { data: oldPlan, error: oldErr } = await sb.from("tasks").select("id").eq("client_id", client_id).eq("source", "plan");
+    if (oldErr) throw new Error(oldErr.message);
+    const oldIds = ((oldPlan || []) as any[]).map((t) => t.id);
+    const newPillarIds: number[] = [];
+    let created = 0, pillarCount = 0;
+    try {
 
     const usedPillars = PILLARS.filter((p) => subs.some((s) => s.pillar === p.key));
     const pillarId = new Map<string, number>();
@@ -184,7 +199,7 @@ Deno.serve(async (req) => {
         client_id, title: p.title, is_pillar: true, category: p.key, source: "plan", status: "open", sort_order: order++,
       }).select("id").single();
       if (error) throw new Error(`pillar insert: ${error.message}`);
-      pillarId.set(p.key, data.id);
+      pillarId.set(p.key, data.id); newPillarIds.push(data.id);
     }
 
     const rows = subs
@@ -194,18 +209,25 @@ Deno.serve(async (req) => {
         title: s.title, details: s.details || null, kind: s.kind, target_month: s.month, due_date: s.due_date || null,
         writes_text: !!s.writes_text, page_url: s.page_url || null, priority: s.priority, impact: s.impact, effort: s.effort, note: s.note,
         source_type: s.source_type, source_ref: s.source_ref || null, source: "plan", status: s.status || "open", sort_order: i,
-        done_at: s.status === "done" ? new Date().toISOString() : null,
+        done_at: s.status === "done" ? (s.done_at || new Date().toISOString()) : null,
       }));
     for (let i = 0; i < rows.length; i += 200) {
       const { error } = await sb.from("tasks").insert(rows.slice(i, i + 200));
       if (error) throw new Error(`subtask insert: ${error.message}`);
     }
+    created = rows.length; pillarCount = usedPillars.length;
+    } catch (e) {
+      // Roll the half-written new plan back (sub-tasks go with their pillar); the previous plan is untouched.
+      if (newPillarIds.length) await sb.from("tasks").delete().in("id", newPillarIds);
+      throw e;
+    }
+    for (let i = 0; i < oldIds.length; i += 200) await sb.from("tasks").delete().in("id", oldIds.slice(i, i + 200));
 
     // A recommendation done before the plan existed got a stand-alone "done" task (sync trigger) — the plan task replaces it.
-    const recRefs = recs.filter((r: any) => r.status !== "pending").map((r: any) => String(r.id));
+    const recRefs = recs.map((r: any) => String(r.id));
     if (recRefs.length) await sb.from("tasks").delete().eq("client_id", client_id).neq("source", "plan").eq("source_type", "recommendation").in("source_ref", recRefs);
     const approved = recs.length;
-    return jsonResponse({ created: rows.length, pillars: usedPillars.length, note: approved ? `כולל ${approved} משימות מההמלצות שאושרו.` : "אין עדיין המלצות שאושרו — התכנית כוללת רק את הנושאים הטכניים/מהירות/סמכות/המרות. אשר המלצות בלשונית ביטויי יעד ועמודי יעד ובנה מחדש." });
+    return jsonResponse({ created, pillars: pillarCount, note: approved ? `כולל ${approved} משימות מההמלצות שאושרו.` : "אין עדיין המלצות שאושרו — התכנית כוללת רק את הנושאים הטכניים/מהירות/סמכות/המרות. אשר המלצות בלשונית ביטויי יעד ועמודי יעד ובנה מחדש." });
   } catch (e) {
     return errorResponse(`שגיאה בבניית התכנית: ${(e as Error).message}`, 500);
   }

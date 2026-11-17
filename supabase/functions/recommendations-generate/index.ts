@@ -236,7 +236,7 @@ Deno.serve(async (req) => {
     }
 
     // Replace pending, keep actioned
-    await sb.from("recommendations").delete().eq("client_id", client_id).eq("status", "pending");
+    await sb.from("recommendations").delete().eq("client_id", client_id).eq("status", "pending").is("rec_key", null); // never the approved jobs
     // de-dup within this batch by dedupe_key (keep highest score)
     const byKey = new Map<string, any>();
     for (const r of recs) { const ex = byKey.get(r.dedupe_key); if (!ex || r.score > ex.score) byKey.set(r.dedupe_key, r); }

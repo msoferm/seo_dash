@@ -84,6 +84,8 @@ export async function proposeForClient(sb: any, clientId: number): Promise<Propo
     `מילת מפתח יעד: "${topic.keyword}". נתוני הזדמנות: ${topic.stats}.`;
 
   const resp = await callClaude({ model: DEFAULT_MODEL, max_tokens: 800, system, messages: [{ role: "user", content: userMsg }] });
+  // A cut-off article is never published.
+  if (resp.stop_reason === "max_tokens") throw new Error("המאמר יצא ארוך מדי ונחתך באמצע, ולכן לא פורסם. בחר כמות מילים קטנה יותר ונסה שוב.");
   const text = textOf(resp);
   const title = (text.match(/TITLE:\s*(.+)/)?.[1] || topic.keyword).trim();
   const reasonBody = (text.match(/REASON:\s*([\s\S]+)$/)?.[1] || "").trim();
@@ -173,6 +175,19 @@ export async function writeAndPublish(sb: any, clientId: number, keyword: string
   }
   const hasSources = sourcesBlock.length > 0;
   const guide = guideText(opts.brief);
+  // A rewrite starts from the page as it is today: its facts, services and prices must survive.
+  let currentPage = "";
+  const rewriteUrl: string | null = opts.brief?.kind === "rewrite" ? (opts.brief.target_url || null) : null;
+  if (rewriteUrl) {
+    try {
+      const key = (u: string) => { try { return decodeURIComponent(String(u || "")).replace(/\/+$/, "").toLowerCase(); } catch { return String(u || "").replace(/\/+$/, "").toLowerCase(); } };
+      const { data: pg } = await sb.from("pages").select("url, title, h1, content_text").eq("client_id", clientId).not("content_text", "is", null);
+      const hit = ((pg || []) as any[]).find((p) => key(p.url) === key(rewriteUrl));
+      if (hit?.content_text) currentPage = `כותרת: ${hit.h1 || hit.title || ""}\n${String(hit.content_text).slice(0, 14000)}`;
+    } catch (_e) { /* optional */ }
+    if (!currentPage) { try { currentPage = (await fetchSourceText(rewriteUrl)).slice(0, 14000); } catch (_e) { /* optional */ } }
+    if (currentPage.length < 200) throw new Error("לא הצלחתי לקרוא את התוכן הנוכחי של העמוד שמשכתבים, ולכן לא כתבתי (שכתוב בלי התוכן הקיים עלול לאבד מידע). הרץ סריקת דפי אתר ונסה שוב.");
+  }
   const lengthRule = opts.words && opts.words > 0
     ? `אורך: כ-${opts.words} מילים (פלוס-מינוס 10%) — זו דרישה מחייבת. `
     : hasSources
@@ -197,6 +212,7 @@ export async function writeAndPublish(sb: any, clientId: number, keyword: string
     "אתה כותב תוכן SEO מקצועי בעברית לבלוג עסקי. כתוב מאמר איכותי, מקורי ומועיל סביב מילת המפתח — כותרת ממוקדת-SEO, מבנה H2/H3, פסקאות ורשימות. " + lengthRule +
     "שלב את מילת המפתח באופן טבעי ושזור מונחים קשורים מהרשימה שסופקה. אל תמציא עובדות/מספרים/מחירים שאינך יכול לאמת. " +
     secondaryRule + intentRule +
+    (currentPage ? "זהו שכתוב של עמוד קיים: שמור על כל העובדות, השירותים, המחירים, פרטי הקשר והנקודות הייחודיות שמופיעים בתוכן הנוכחי (למטה) — אל תשמיט ואל תמציא; שפר ניסוח, מבנה ועומק, והוסף את מה שחסר לפי המדריך. " : "") +
     (guide ? "חובה: עקוב אחרי מדריך הכתיבה שסופק למטה — מבנה הכותרות (H1/H2/H3), מילות המפתח, כוונת המשתמש, מה העמוד חייב לכלול, הקישורים הפנימיים והכותרת/תיאור המומלצים. אם יש הנחיה נוספת מהצוות — היא גוברת על המדריך כשיש סתירה. " : "") +
     (hasSources ? "חובה: התבסס על חומרי המקור שסופקו למטה — קח מהם רעיונות, נקודות, זוויות וטקסטים, שלב אותם בצורה מקורית (בלי העתקה מילולית) והתייחס לכל אחד מהמקורות. " : "") +
     (instructions ? `הנחיות חובה של הצוות (כבד תמיד): ${instructions}\n` : "") +
@@ -216,6 +232,7 @@ export async function writeAndPublish(sb: any, clientId: number, keyword: string
     (secondaryKws.length ? `ביטויי משנה שהוגדרו לעמוד היעד (שלב אותם): ${secondaryKws.join(" | ")}.\n` : "") +
     (intentConclusions ? `\n=== ניתוח כוונת המשתמש לעמוד (כבד אותו) ===\n${intentConclusions}\n=== סוף ===\n` : "") +
     (guide ? `\n=== מדריך כתיבה למאמר (מההמלצה שאושרה — חובה לעקוב) ===\n${guide}\n=== סוף מדריך הכתיבה ===\n` : "") +
+    (currentPage ? `\n=== התוכן הנוכחי של העמוד שמשכתבים (שמור על העובדות שבו) ===\n${currentPage}\n=== סוף התוכן הנוכחי ===\n` : "") +
     (hasSources ? `\n=== חומרי מקור שעליך להתבסס עליהם (חובה) ===\n${sourcesBlock}\n=== סוף חומרי המקור ===\n` : "") +
     (internalLinks.length ? `\n=== קישורים פנימיים לשילוב (השתמש בכתובות המדויקות, ורק בהן) ===\n${internalLinksBlock}\n=== סוף הקישורים הפנימיים ===\n` : "") +
     `כתוב מאמר בלוג שיווקי-מקצועי.`;
@@ -242,7 +259,11 @@ export async function writeAndPublish(sb: any, clientId: number, keyword: string
 // "publish this edited version" path (publishEdited).
 async function wpPublish(sb: any, clientId: number, cw: any, f: { title: string; html: string; excerpt: string; keyword: string; imageQuery?: string; imagePrompt?: string; imageAlt?: string; proposalId?: number; forceDraft?: boolean }): Promise<PublishResult> {
   // A rewrite of an existing page is written as a draft — never a second live page competing with it.
-  if (f.proposalId && !f.forceDraft) { const { data: pp } = await sb.from("blog_posts").select("target_url").eq("id", f.proposalId).maybeSingle(); if (pp?.target_url) f.forceDraft = true; }
+  if (f.proposalId && !f.forceDraft) {
+    const { data: pp, error: ppErr } = await sb.from("blog_posts").select("target_url").eq("id", f.proposalId).maybeSingle();
+    if (ppErr) throw new Error("לא הצלחתי לבדוק אם זה שכתוב של עמוד קיים, ולכן לא פרסמתי. נסה שוב.");
+    if (pp?.target_url) f.forceDraft = true;
+  }
   const { title, html, excerpt, keyword } = f;
   const site = normalizeSite(cw.site_url);
   const auth = basicAuth(cw.username, cw.app_password);
@@ -303,6 +324,20 @@ export async function approveProposal(sb: any, proposalId: number, modification?
   const { data: p } = await sb.from("blog_posts").select("*").eq("id", proposalId).maybeSingle();
   if (!p) throw new Error("ההצעה לא נמצאה");
   if (p.status !== "proposed") throw new Error("ההצעה כבר טופלה");
+  // Claim it, so a second click (or a retry after a timeout while the first run is still writing) can't publish twice.
+  const stale = new Date(Date.now() - 6 * 60000).toISOString();
+  const { data: claimed, error: claimErr } = await sb.from("blog_posts").update({ writing_started_at: new Date().toISOString() })
+    .eq("id", proposalId).eq("status", "proposed").or(`writing_started_at.is.null,writing_started_at.lt.${stale}`).select("id");
+  if (claimErr) throw new Error(claimErr.message);
+  if (!claimed?.length) throw new Error("המאמר הזה כבר נכתב עכשיו (לחיצה קודמת עדיין רצה). המתן כמה דקות ורענן.");
+  try {
+    return await approveClaimed(sb, p, proposalId, modification, internalLinks);
+  } catch (e) {
+    await sb.from("blog_posts").update({ writing_started_at: null }).eq("id", proposalId).eq("status", "proposed");
+    throw e;
+  }
+}
+async function approveClaimed(sb: any, p: any, proposalId: number, modification?: string, internalLinks?: InternalLink[]): Promise<PublishResult> {
   return await writeAndPublish(sb, p.client_id, p.keyword, { proposalId, modification, sources: (p.sources as string[]) || undefined, internalLinks, brief: p.brief || undefined, words: p.word_count || undefined, forceDraft: !!p.target_url });
 }
 

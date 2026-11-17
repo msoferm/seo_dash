@@ -14,7 +14,9 @@
  * Big hubs are analysed in parts ("H1.0", "H1.1" … CHILDREN_PER_PART children each) so every request
  * stays well under the edge-function time limit.
  * action "rec_details": internal links (from → to, anchor, quoted/new text), title+meta and heading outlines for one recommendation.
- * rev: 2026-11-16a
+ * Service pages ("money pages": auto-detected from the URL + clients.key_pages corrections) are always parent
+ * pages in the site map, and recommendations strengthen them — a service keyword is never moved to an article.
+ * rev: 2026-11-17a
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { FRAMEWORK } from "../_shared/intent_framework.ts";
@@ -29,6 +31,8 @@ type Row = { page: string; term: string; clicks: number; impressions: number; ct
 interface KwAgg { term: string; impressions: number; clicks: number; best: number; pages: Row[]; file?: { impressions: number; position: number | null; files: string[] } }
 
 const norm = (u: string) => (u || "").replace(/\/+$/, "").toLowerCase();
+/** Pages under a services section of the site, e.g. /שירותים/כתב-כמויות/ (the section's index page itself is not one). Must match the UI (api.ts SERVICE_PATH_RE). */
+const SERVICE_PATH_RE = new RegExp("^/(?:[a-z]{2}/)?(שירותים|שירות|השירותים-שלנו|שירותי-[^/]+|services?|our-services|solutions|פתרונות|תחומי-התמחות|תחומי-פעילות|תחומי-עיסוק)/[^/]+/?$", "i");
 function decodePath(u: string): string {
   try { return decodeURIComponent(u.replace(/^https?:\/\/[^/]+/, "")) || u; } catch { return u; }
 }
@@ -79,9 +83,9 @@ Deno.serve(async (req) => {
     const { client_id, from, to } = body;
     const analyze = body.action === "analyze";
     const convo: { role: string; content: string }[] = Array.isArray(body.messages) ? body.messages : [];
-    if (body.action !== "rec_intent" && (!client_id || !from || !to || (!analyze && convo.length === 0))) return errorResponse("חסר client_id / טווח תאריכים / הודעה", 400);
+    if (body.action !== "rec_intent" && (!client_id || !from || !to || (!analyze && body.action !== "rec_details" && convo.length === 0))) return errorResponse("חסר client_id / טווח תאריכים / הודעה", 400);
 
-    const { data: client } = await sb.from("clients").select("name, domain, notes").eq("id", client_id).maybeSingle();
+    const { data: client } = await sb.from("clients").select("name, domain, notes, key_pages").eq("id", client_id).maybeSingle();
     if (!client) return errorResponse("לקוח לא נמצא", 404);
 
     // Detailed user intent for one recommendation's keyword group (same framework as "כוונת המשתמש").
@@ -172,6 +176,20 @@ Deno.serve(async (req) => {
     for (const p of intents || []) idOf(p.page_url);
     for (const p of crawled || []) idOf(p.url); // indexed/crawled pages with no search data yet
 
+    // ---- The business's main service pages (money pages): URL pattern + the team's corrections ----
+    const pathKey = (u: string) => norm(decodePath(String(u || "")));
+    const kp = (client as any).key_pages || {};
+    const kpInc = new Set<string>((kp.include || []).map(pathKey));
+    const kpExc = new Set<string>((kp.exclude || []).map(pathKey));
+    for (const u of kp.include || []) if (u) idOf(u);
+    const isService = (u: string | null | undefined) => {
+      if (!u) return false;
+      const k = pathKey(u);
+      if (kpExc.has(k)) return false;
+      return kpInc.has(k) || SERVICE_PATH_RE.test(decodePath(u));
+    };
+    const servicePages = [...pageUrl.values()].filter(isService);
+
     const targetLabel = (term: string) => {
       const t = targetByKw.get(term);
       if (!t) return "";
@@ -194,6 +212,7 @@ Deno.serve(async (req) => {
       if (c?.title) bits.push(`title: ${c.title}`);
       if (c?.h1 && c.h1 !== c.title) bits.push(`H1: ${c.h1}`);
       bits.push(`ח${tot}`);
+      if (isService(u)) bits.push("★ עמוד שירות ראשי");
       return bits.join(" | ");
     });
     const targetLines = (targets || []).map((t: any) =>
@@ -225,6 +244,8 @@ Deno.serve(async (req) => {
 
     const snapshot = [
       `=== עמודים (מזהה = נתיב | title | H1 | סה"כ חשיפות) — ${pageUrl.size} ===`, ...pageLines,
+      `\n=== ★ עמודי השירות הראשיים של העסק (עמודי הכסף — ${servicePages.length}) ===`,
+      ...(servicePages.length ? servicePages.map((u) => `${idOf(u)} = ${decodePath(u)}`) : ["לא זוהו עמודי שירות"]),
       `\n=== מילות מפתח מ-Search Console (${from} עד ${to}) — ${kws.length} סה"כ, מוצגות ${Math.min(kws.length, MAX_KW_IN_SNAPSHOT)} המובילות בחשיפות ===`,
       `פורמט: מילה | ח=חשיפות ק=קליקים | עמודים מדורגים: מזהה(מ=מיקום ממוצע, ח, ק) | החלטת יעד. מילים "מקובץ שהועלה בלבד" הגיעו מקובץ Search Console שהועלה (ללא פילוח לפי עמוד) — הנתונים שלהן מצטברים לתקופת הקובץ.`,
       ...kws.slice(0, MAX_KW_IN_SNAPSHOT).map((k) => kwLine(k)),
@@ -254,6 +275,11 @@ Deno.serve(async (req) => {
         text:
           "אתה יועץ SEO בכיר בעברית, ובו בזמן אסטרטג שיווקי ומומחה לארכיטקטורת אתר היררכית: שיוך מילות מפתח לעמודים, כוונת משתמש, קיבוץ מילים לעמוד אחד מול פיצול לעמודים נפרדים, מניעת קניבליזציה, עמודי עוגן ואשכולות, וקישוריות פנימית — במטרה למקסם חשיפות וכניסות מגוגל לטווח הארוך. " +
           "חשוב אסטרטגית: מילה שכבר מדורגת היא נכס — שקול סיכון מול רווח לפני שמזיזים אותה; מילה בלי עמוד לא תמיד מצדיקה עמוד חדש — הכרע לפי כוונה, פוטנציאל וערך עסקי. " +
+          "עמודי שירות ראשיים (מסומנים ★ ברשימת העמודים) הם עמודי הכסף של העסק: הם גבוהים בהיררכיית האתר, מקבלים קישור מהתפריט, ומהם מגיעות הפניות. לכן: " +
+          "(1) מילים עם כוונת שירות/רכישה (שם השירות, מחיר, חברה/איש מקצוע, 'שירות X') שייכות לעמוד השירות — גם אם היום מאמר או עמוד הבית מדורגים עליהן טוב יותר; חשיפות נמוכות של עמוד שירות הן בעיה שצריך לפתור, לא סיבה לוותר עליו. " +
+          "(2) לעולם אל תמליץ להעביר מילת שירות מעמוד שירות אל מאמר. כשמאמר מתחרה בעמוד השירות — מחזקים את עמוד השירות (תוכן, כותרת, קישורים פנימיים מהמאמר עם מילת השירות כעוגן) וממקדים את המאמר בכוונת המידע שלו. " +
+          "(3) מאמרים ומדריכים הם עמודי בן שתומכים בעמוד השירות ומקשרים אליו. " +
+          "זהירות (חובה): אל תמליץ למחוק עמוד, להפנות 301 או לשנות כתובת של עמוד שמדורג ומקבל חשיפות, בלי לכתוב במפורש את הסיכון ומה בודקים קודם; בספק — עדיף לחזק ולקשר מאשר למחוק. " +
           "לרשותך תמונת מצב מלאה של נתוני הלקוח (למטה). התבסס עליה ועל הכלים — אל תמציא מספרים, עמודים או מילים. " +
           "למילים שלא מופיעות בתמונת המצב השתמש ב-search_keywords; לפרטים מלאים על עמוד (כולל ניתוח כוונה מלא) השתמש ב-get_page.\n" +
           "כללים לשיוך מילים לעמוד: מילים עם אותה כוונת משתמש (אותו צורך, אותו שלב במסע, אותה תשובה מצופה) — באותו עמוד; כוונה שונה (מידע מול רכישה, מוצר שונה, קהל שונה) — עמודים נפרדים. " +
@@ -402,7 +428,7 @@ Deno.serve(async (req) => {
       const pageBlock = (k: string) => {
         const c = crawlByUrl.get(k); const url = c?.url || pageUrl.get(pageId.get(k) || "") || k;
         const rs = (byPage.get(k) || []).slice().sort((a, b) => b.impressions - a.impressions);
-        return `--- ${idOf(url)} ${decodePath(url)} ---\n` +
+        return `--- ${idOf(url)} ${decodePath(url)}${isService(url) ? " (★ עמוד שירות ראשי)" : ""} ---\n` +
           `title היום: ${c?.title || "—"} | meta היום: ${c?.meta_description || "—"} | H1: ${c?.h1 || "—"} | ${rs.reduce((s, r) => s + r.impressions, 0)} חשיפות\n` +
           `מדורג על: ${rs.slice(0, 10).map((r) => `${r.term} (מיקום ${r.position}, ${r.impressions} חשיפות)`).join("; ") || "—"}\n` +
           (elemText(c) ? `[${elemText(c)}]\n` : "") +
@@ -417,7 +443,7 @@ Deno.serve(async (req) => {
         `\nעמודים רלוונטיים (טקסט מהסריקה):\n${[...cand].slice(0, 10).map(pageBlock).join("\n\n")}\n\n` +
         "המשימה — שלושה חלקים:\n" +
         "1. קישורים פנימיים שכדאי להוסיף באתר כדי לחזק את העמודים של ההמלצה, לפי חוקי הקידום: " +
-        "קשר מעמודים חזקים ורלוונטיים (חשיפות גבוהות, נושא קרוב) אל העמוד שמחזקים; עמוד בן ↔ עמוד האב שלו; עמוד שמאחדים/מעבירים ממנו מילה — מקשר לעמוד היעד עם המילה כעוגן; " +
+        "קשר מעמודים חזקים ורלוונטיים (חשיפות גבוהות, נושא קרוב) אל העמוד שמחזקים; עמוד בן ↔ עמוד האב שלו; עמודי שירות (★) הם היעד המועדף לקישורים ממאמרים, ומילת שירות כעוגן מפנה תמיד לעמוד השירות ולא למאמר;עמוד שמאחדים/מעבירים ממנו מילה — מקשר לעמוד היעד עם המילה כעוגן; " +
         "טקסט העוגן = מילת היעד של עמוד היעד או וריאציה טבעית שלה, ולעולם לא אותו עוגן לשני עמודים שונים (זה יוצר קניבליזציה); לא לקשר עמוד לעצמו; קישור אחד לכל זוג עמודים; עדיף קישור בתוך פסקה על פני תפריט/פוטר. " +
         "לכל קישור: אם בטקסט של העמוד היוצא יש משפט קיים שאפשר להפוך בו מילים לקישור — העתק אותו מילה במילה ל-existing_text (רק משפט שבאמת מופיע בטקסט למעלה). אם אין — כתוב ב-new_text משפט קצר וטבעי להוספה לעמוד היוצא, שכולל את העוגן. " +
         "כשעמוד היעד עוד לא קיים (עמוד חדש) — to = \"new\". 4–10 קישורים, החשובים ביותר קודם.\n" +
@@ -431,14 +457,29 @@ Deno.serve(async (req) => {
       const raw = textOf(resp);
       const pageOf = (p: unknown) => { const s = String(p || "").trim(); return !s || s.toLowerCase() === "new" ? null : resolve(s); };
       const label = (u: string | null) => (u ? decodePath(u) : `עמוד חדש: ${newTitle || "עמוד חדש"}`);
+      // Every link is checked against the real page text: a "quoted" sentence that isn't on the page (or doesn't
+      // contain the anchor) becomes a sentence to add; one anchor never points at two pages; one link per page pair.
+      const flat = (t: string) => String(t || "").replace(/[\s ]+/g, " ").replace(/["'״׳“”‘’]/g, "").trim().toLowerCase();
+      const anchorTo = new Map<string, string>();
+      const pairs = new Set<string>();
       const links = parseObj(raw, "links").map((l: any) => {
         const from = pageOf(l.from), toU = pageOf(l.to);
-        return { reason: unId(l.reason || ""), from_url: from, from_label: label(from), to_url: toU, to_label: label(toU), anchor: String(l.anchor || "").trim(), existing_text: unId(l.existing_text || ""), new_text: unId(l.new_text || "") };
-      }).filter((l: any) => l.from_url && l.anchor && norm(l.from_url) !== norm(l.to_url || ""));
+        const anchor = String(l.anchor || "").trim();
+        let existing = unId(l.existing_text || "").trim(), fresh = unId(l.new_text || "").trim();
+        const pageText = from ? flat(crawlByUrl.get(norm(from))?.content_text || "") : "";
+        if (existing && !(pageText.includes(flat(existing)) && flat(existing).includes(flat(anchor)))) { if (!fresh) fresh = existing; existing = ""; }
+        if (fresh && !flat(fresh).includes(flat(anchor))) fresh = `${fresh} (טקסט הקישור: ${anchor})`;
+        return { reason: unId(l.reason || ""), from_url: from, from_label: label(from), to_url: toU, to_label: label(toU), anchor, existing_text: existing, new_text: existing ? "" : fresh, to_service: isService(toU) };
+      }).filter((l: any) => l.from_url && l.anchor && (l.existing_text || l.new_text) && norm(l.from_url) !== norm(l.to_url || ""))
+        .filter((l: any) => {
+          const tk = l.to_url ? norm(l.to_url) : "new", ak = flat(l.anchor), pk = `${norm(l.from_url)}>${tk}`;
+          if (pairs.has(pk) || (anchorTo.has(ak) && anchorTo.get(ak) !== tk)) return false;
+          pairs.add(pk); anchorTo.set(ak, tk); return true;
+        });
       const meta = parseObj(raw, "meta").map((m: any) => {
         const u = pageOf(m.page); const c = u ? crawlByUrl.get(norm(u)) : null;
         return { page_url: u, page_label: label(u), current_title: c?.title || "", current_meta: c?.meta_description || "", new_title: String(m.new_title || "").trim(), new_meta: String(m.new_meta || "").trim(), why: unId(m.why || "") };
-      }).filter((m: any) => m.new_title || m.new_meta);
+      }).filter((m: any) => (m.new_title && m.new_title !== m.current_title) || (m.new_meta && m.new_meta !== m.current_meta));
       const outlines = parseObj(raw, "outlines").map((o: any) => {
         const u = pageOf(o.page);
         return { page_url: u, page_label: label(u), h1: String(o.h1 || ""), sections: (Array.isArray(o.sections) ? o.sections : []).map((s: any) => ({ h2: String(s.h2 || ""), h3: (Array.isArray(s.h3) ? s.h3 : []).map(String) })).filter((s: any) => s.h2), must_include: (Array.isArray(o.must_include) ? o.must_include : []).map((x: any) => unId(String(x))) };
@@ -493,7 +534,14 @@ Deno.serve(async (req) => {
           "שלב 2 — מפת אתר היררכית. על בסיס קבוצות הכוונה למטה, הנתונים ותוכן העמודים, בנה את המבנה האידיאלי של האתר: עמודי אב (hub / עמוד עוגן) ומתחתם עמודי בן. " +
           "לכל קבוצה קבע לאיזה עמוד היא שייכת — עמוד קיים (לפי מזהה) או עמוד חדש. כל קבוצה חייבת להופיע פעם אחת במפה. " +
           "כשיש יותר מדרך סבירה אחת (למשל: להשתמש בעמוד קיים חזק כעמוד אב מול לפתוח עמוד אב חדש וממוקד) — פרט את החלופות עם יתרונות וחסרונות וסמן את המומלצת. " +
-          "שקול: מילים שכבר מדורגות הן נכס (סיכון בהזזה), עומק קליקים, קישוריות פנימית, וערך עסקי.\n\n" +
+          "שקול: מילים שכבר מדורגות הן נכס (סיכון בהזזה), עומק קליקים, קישוריות פנימית, וערך עסקי.\n" +
+          (servicePages.length
+            ? `חובה — עמודי השירות הראשיים (★): ${servicePages.map((u) => idOf(u)).join(", ")}. ` +
+              "כל אחד מהם חייב להיות עמוד אב (hub) במפה, של קבוצות הכוונה של השירות שלו — כולל קבוצות עם כוונת שירות/רכישה שמאמר או עמוד הבית מדורגים עליהן היום. " +
+              "מאמרים ומדריכים באותו נושא הם עמודי הבן שלו. מאמר לא יהיה עמוד אב מעל עמוד שירות, ועמוד שירות לא יהיה עמוד בן. אל תאגד עמודי שירות כבנים תחת עמוד רשימת השירותים הכללי. " +
+              "עמוד שירות שאין לו קבוצה מתאימה — עדיין עמוד אב עם clusters ריק, וכתוב ב-why אילו מילים חסרות לו.\n"
+            : "") +
+          "\n" +
           `קבוצות הכוונה:\n${clusters.filter((c) => c.id !== "C_IRR").map(clusterText).join("\n")}\n\n` +
           'החזר JSON בלבד: {"hubs":[{"id":"H1","name":"<שם עמוד האב>","page":"<מזהה עמוד קיים או new>","new_title":"<רק אם new>","clusters":["C1"],"why":"<למה זה עמוד האב — בקצרה, עם נתונים>",' +
           '"children":[{"name":"<שם עמוד הבן>","page":"<מזהה או new>","new_title":"<רק אם new>","clusters":["C2"],"why":"<למה>"}],' +
@@ -502,11 +550,43 @@ Deno.serve(async (req) => {
         const j = (() => { try { return extractJson(textOf(resp)); } catch { return null; } })();
         if (!j?.hubs) return errorResponse("ה-AI לא החזיר מפת אתר תקינה — נסה שוב", 502);
         const fixPage = (p: any) => (String(p || "").toLowerCase() === "new" ? null : resolve(p));
-        const hubs = (j.hubs || []).map((h: any, i: number) => ({
+        let hubs: any[] = (j.hubs || []).map((h: any, i: number) => ({
           id: String(h.id || `H${i + 1}`), name: unId(h.name), page_url: fixPage(h.page), new_title: h.new_title || "", clusters: h.clusters || [], why: unId(h.why || ""),
           children: (h.children || []).map((c: any) => ({ name: unId(c.name), page_url: fixPage(c.page), new_title: c.new_title || "", clusters: c.clusters || [], why: unId(c.why || "") })),
           alternatives: (h.alternatives || []).map((a: any) => ({ option: unId(a.option), pros: unId(a.pros || ""), cons: unId(a.cons || ""), recommended: !!a.recommended })),
         }));
+        // Safety net for the service-pages rule: a service page listed as a child becomes a parent page of its own
+        // groups; one that is missing from the map is added. Each intent group stays in one place only.
+        const validCl = new Set(clusters.map((c: any) => c.id));
+        const seenCl = new Set<string>();
+        const own = (ids: any[]) => (Array.isArray(ids) ? ids : []).map(String).filter((id) => validCl.has(id) && id !== "C_IRR" && !seenCl.has(id) && (seenCl.add(id), true));
+        const promoted: any[] = [];
+        for (const h of hubs) {
+          h.clusters = own(h.clusters);
+          const keep: any[] = [];
+          for (const c of h.children) {
+            c.clusters = own(c.clusters);
+            if (c.page_url && isService(c.page_url) && norm(c.page_url) !== norm(h.page_url || "")) promoted.push(c); else keep.push(c);
+          }
+          h.children = keep;
+        }
+        const hubOf = (u: string) => hubs.find((h) => h.page_url && norm(h.page_url) === norm(u));
+        for (const c of promoted) {
+          const ex = hubOf(c.page_url);
+          if (ex) ex.clusters.push(...c.clusters);
+          else hubs.push({ id: "", name: c.name, page_url: c.page_url, new_title: "", clusters: c.clusters, why: c.why, children: [], alternatives: [] });
+        }
+        for (const u of servicePages) {
+          if (hubOf(u)) continue;
+          const c = crawlByUrl.get(norm(u));
+          hubs.push({ id: "", name: c?.h1 || c?.title || decodePath(u), page_url: u, new_title: "", clusters: [], why: "עמוד שירות ראשי של העסק שאין לו עדיין קבוצת מילים משלו בנתוני החיפוש — צריך לקבוע לו מילות יעד ולחזק אותו.", children: [], alternatives: [] });
+        }
+        // Groups the AI left out of the map stay visible instead of disappearing.
+        const leftover = clusters.filter((c: any) => c.id !== "C_IRR" && !seenCl.has(c.id)).map((c: any) => c.id);
+        if (leftover.length) hubs.push({ id: "", name: "קבוצות שלא שובצו במפה", page_url: null, new_title: "", clusters: leftover, why: "ה-AI לא שיבץ את הקבוצות האלה לעמוד — כדאי לבדוק ידנית.", children: [], alternatives: [], unplaced: true });
+        // Service pages first, stable ids.
+        hubs = [...hubs.filter((h) => isService(h.page_url)), ...hubs.filter((h) => !isService(h.page_url))]
+          .map((h, i) => ({ ...h, id: `H${i + 1}`, service: isService(h.page_url) }));
         const hierarchy = { hubs, notes: unId(j.notes || "") };
         await sb.from("structure_ai_analysis").update({ hierarchy, stage: "hierarchy" }).eq("client_id", client_id);
         return jsonResponse({ hierarchy });
@@ -526,14 +606,21 @@ Deno.serve(async (req) => {
           const kids = part == null ? hub.children : hub.children.slice(part * CHILDREN_PER_PART, (part + 1) * CHILDREN_PER_PART);
           const withHub = part == null || part === 0;
           scope =
-            `עמוד אב: "${hub.name}" → ${pageRef(hub.page_url, hub.new_title)}. למה: ${hub.why}\n` +
+            (hub.unplaced
+              ? "קבוצות מילים שלא שובצו לאף עמוד במפה — קבע לכל קבוצה עמוד קיים מתאים (עדיף עמוד שירות ★ כשהכוונה היא שירות) או עמוד חדש.\n"
+              : `עמוד אב: "${hub.name}" → ${pageRef(hub.page_url, hub.new_title)}${isService(hub.page_url) ? " (★ עמוד שירות ראשי)" : ""}. למה: ${hub.why}\n`) +
             (withHub ? `קבוצות של עמוד האב:\n${cl(hub.clusters).map(clusterText).join("\n")}\n`
               : `(חלק ${part! + 1} של עמוד האב: התמקד רק בעמודי הבן שלמטה ובקשר שלהם לעמוד האב. עמוד האב עצמו נותח בחלק אחר)\n`) +
             kids.map((c: any) => `עמוד בן: "${c.name}" → ${pageRef(c.page_url, c.new_title)}. למה: ${c.why}\n${cl(c.clusters).map(clusterText).join("\n")}`).join("\n") +
+            (isService(hub.page_url) && withHub
+              ? "\nעמוד האב הזה הוא עמוד שירות ראשי (עמוד כסף). חובה לכלול המלצה אחת לפחות שמחזקת את עמוד השירות עצמו: אילו מילים מרכזים בו, מה חסר בתוכן שלו מול כוונת מי שמחפש את השירות (לפי הטקסט המלא שלמעלה), ואילו מאמרים צריכים לקשר אליו ובאיזה טקסט קישור. " +
+                "אם מאמר או עמוד הבית מדורגים היום טוב ממנו על מילת השירות — לא מעבירים את המילה אליהם: מחזקים את עמוד השירות וממקדים את המאמר בכוונת המידע. אם אין לעמוד קבוצת מילים — כתוב המלצה מסוג site_strategy עם העמוד ב-pages.\n"
+              : "") +
             (hub.alternatives?.length ? `\nחלופות שנשקלו: ${hub.alternatives.map((a: any) => `${a.recommended ? "[מומלץ] " : ""}${a.option} (+ ${a.pros} / − ${a.cons})`).join(" | ")}` : "");
         } else {
           scope = `המלצות ברמת האתר כולו, על בסיס מפת האתר:\n${hubs.map((h) => `- ${h.name} → ${pageRef(h.page_url, h.new_title)}; בנים: ${h.children.map((c: any) => `${c.name} → ${pageRef(c.page_url, c.new_title)}`).join(", ") || "—"}`).join("\n")}\nהערות מבנה: ${cur?.hierarchy?.notes || "—"}\n` +
-            "התמקד במה שלא שייך לעמוד אב אחד: קישוריות פנימית בין עמודי האב והבנים, תפריט וניווט, עמודים חלשים/כפולים לאיחוד או להפניה, ועמודים שאינם במפה. עד 6 המלצות, המשמעותיות ביותר.";
+            "התמקד רק במה שלא שייך לעמוד אב אחד: קישוריות פנימית בין עמודי האב (ובמיוחד אל עמודי השירות ★), תפריט וניווט, עמודים כפולים או כתובות שגויות, ועמודים שאינם במפה. " +
+            "כל ההמלצות כאן מסוג site_strategy בלבד, בלי שיוך מילים (actions ריק) — שיוך מילים וקניבליזציה כבר טופלו בעמודי האב, אל תחזור עליהם. עד 5 המלצות, המשמעותיות ביותר; אם אין מה להוסיף — החזר רשימה ריקה.";
         }
         // The pages this unit is about: their full text + elements, so recommendations match what is really on them.
         const scopeKws = new Set<string>();
@@ -563,7 +650,21 @@ Deno.serve(async (req) => {
         const resp = await callWithRetry(ask, 7000);
         const stamp = Date.now().toString(36);
         const recs = parseObj(textOf(resp), "recs").map((r: any, i: number) => normalizeRec(r, `${hubId}-${stamp}-${i}`, hub ? hub.name : "ברמת האתר"))
-          .map((r: any) => (scopeKws.size ? { ...r, keywords: r.keywords.filter((k: string) => scopeKws.has(k)), actions: r.actions.filter((a: any) => scopeKws.has(a.keyword)) } : r))
+          // A hub's recommendations stay inside its own keyword groups; site-wide ones carry no keyword moves.
+          .map((r: any) => (hub ? { ...r, keywords: r.keywords.filter((k: string) => scopeKws.has(k)), actions: r.actions.filter((a: any) => scopeKws.has(a.keyword)) } : { ...r, type: "site_strategy", keywords: [], actions: [] }))
+          // Guard: a keyword that lives on a service page is never moved onto a non-service page.
+          .map((r: any) => {
+            const bad = (a: any) => {
+              const cur = byKw.get(a.keyword)?.pages[0]?.page; const t = targetByKw.get(a.keyword)?.page_url;
+              const home = cur && isService(cur) ? cur : t && isService(t) ? t : null;
+              return !!home && !!a.page_url && !isService(a.page_url) && norm(a.page_url) !== norm(home);
+            };
+            const dropped: string[] = r.actions.filter(bad).map((a: any) => a.keyword);
+            return dropped.length ? { ...r, actions: r.actions.filter((a: any) => !bad(a)), keywords: r.keywords.filter((k: string) => !dropped.includes(k)), _guard: true } : r;
+          })
+          .filter((r: any) => !(r._guard && r.keywords.length === 0)) // the whole point of it was the blocked move
+          .map(({ _guard, ...r }: any) => r)
+          .map((r: any) => (r.keywords.length === 0 && r.type !== "site_strategy" && r.pages.length ? { ...r, type: "site_strategy" } : r))
           .filter((r: any) => r.title.trim() && (r.keywords.length > 0 || r.type === "site_strategy"));
         return jsonResponse({ recs, stop: resp.stop_reason });
       }
