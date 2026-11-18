@@ -2079,6 +2079,8 @@ export interface StructureRec {
   hub?: string;
   considerations?: StructureConsiderations;
   details?: RecDetails;
+  /** "אזכור וקישור": the paragraph + link to add on a service page (built by the system from the team's choice). */
+  bridge?: boolean; mention_keywords?: string[];
 }
 export interface RecLink { reason: string; from_url: string | null; from_label: string; to_url: string | null; to_label: string; anchor: string; existing_text: string; new_text: string; to_service?: boolean }
 export interface RecMeta { page_url: string | null; page_label: string; current_title: string; current_meta: string; new_title: string; new_meta: string; why: string }
@@ -2115,9 +2117,22 @@ export interface ServiceKwItem {
   best_page: string | null; best_position: number | null;
   /** The system's recommendation + why. The team's own choice lives in ServiceKws.assigned. */
   keep: boolean; reason: string; source: "ranking" | "target" | "suggested" | "manual";
+  /** assign = competes on the service page · mention = the page only mentions it and links to its own page · none. Missing on older analyses (then: keep). */
+  mode?: ServiceKwMode;
+  /** The keyword's intent group in the keyword map, for the explanation. */
+  group?: string; group_size?: number; group_impressions?: number;
 }
+export type ServiceKwMode = "assign" | "mention" | "none";
+export const serviceKwMode = (it: ServiceKwItem): ServiceKwMode => it.mode ?? (it.keep ? "assign" : "none");
 export interface ServiceKwPage { url: string; title: string; items: ServiceKwItem[]; error?: string }
-export interface ServiceKws { pages: ServiceKwPage[]; assigned: Record<string, string>; confirmed_at: string | null }
+export interface ServiceKws {
+  pages: ServiceKwPage[];
+  /** keyword → the service page it competes on. */
+  assigned: Record<string, string>;
+  /** keyword → the service page that only mentions it and links to the page that owns it ("אזכור וקישור"). */
+  mentions?: Record<string, string>;
+  confirmed_at: string | null;
+}
 /** One stage of the combined analysis (map → service keywords per service page → hierarchy → recs per hub). */
 export async function runStructureStage(clientId: number, from: string, to: string, stage: "map" | "service_kws" | "hierarchy" | "recs", hubId?: string, existing?: string[], page?: string): Promise<any> {
   return await invokeFn("structure-chat", { client_id: clientId, from, to, action: "analyze", stage, hub_id: hubId, existing, page });

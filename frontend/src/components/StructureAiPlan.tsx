@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Sparkles, Loader2, Check, PencilLine, StickyNote, Eye, EyeOff, ExternalLink, CheckCircle2, Bot, Network, ListChecks, MessageCircle, FilePlus, ChevronDown, ChevronUp, PlayCircle, Link2, Star, X, Plus, ScanSearch, ArrowLeft, Lightbulb } from "lucide-react";
 import * as api from "../api";
-import type { StructureAction, StructureDecision, StructureRec, StructureAnalysis, RecLink, ServiceKws, ServiceKwPage, ServiceKwItem, Client } from "../api";
+import type { StructureAction, StructureDecision, StructureRec, StructureAnalysis, RecLink, ServiceKws, ServiceKwPage, ServiceKwItem, ServiceKwMode, Client } from "../api";
 import { LinksTable, MetaTable } from "./WritingGuideView";
 import { SELECTED_COLOR, REC_TYPE_LABEL } from "../lib/decisionColors";
 import { Md } from "./RichText";
@@ -65,6 +65,23 @@ const FRAME = "rounded-2xl border-2 border-violet-200 bg-violet-50 p-5";
 
 /** Add a unit's recommendations to the list without repeating work: a keyword belongs to one recommendation
  *  only (the first that claimed it), and a keyword-less structure recommendation about the same pages isn't repeated. */
+/** The system's recommendation as a choice: a keyword recommended for two service pages goes to the one that ranks
+ *  better on it, and "assign" on any page wins over "mention" on another (one page competes on a keyword). */
+function recommended(pages: ServiceKwPage[]): { assigned: Record<string, string>; mentions: Record<string, string> } {
+  const pick = (mode: "assign" | "mention") => {
+    const best = new Map<string, { url: string; pos: number }>();
+    for (const p of pages) for (const it of p.items) {
+      if (api.serviceKwMode(it) !== mode) continue;
+      const pos = it.position ?? 999; const cur = best.get(it.keyword);
+      if (!cur || pos < cur.pos) best.set(it.keyword, { url: p.url, pos });
+    }
+    return best;
+  };
+  const assigned = Object.fromEntries([...pick("assign")].map(([k, b]) => [k, b.url]));
+  const mentions = Object.fromEntries([...pick("mention")].filter(([k]) => !(k in assigned)).map(([k, b]) => [k, b.url]));
+  return { assigned, mentions };
+}
+
 function mergeRecs(prev: StructureRec[], add: StructureRec[]): StructureRec[] {
   const out = [...prev];
   const owned = new Set(prev.flatMap((r) => r.keywords));
@@ -72,7 +89,7 @@ function mergeRecs(prev: StructureRec[], add: StructureRec[]): StructureRec[] {
   for (const r of add) {
     const kws = r.keywords.filter((k) => !owned.has(k));
     if (r.keywords.length && !kws.length) continue;
-    if (!r.keywords.length && out.some((x) => !x.keywords.length && x.type === r.type && sig(x) && sig(x) === sig(r))) continue;
+    if (!r.keywords.length && out.some((x) => !x.keywords.length && x.type === r.type && sig(x) && sig(x) === sig(r) && (x.bridge ? x.title : "") === (r.bridge ? r.title : ""))) continue;
     kws.forEach((k) => owned.add(k));
     out.push(kws.length === r.keywords.length ? r : { ...r, keywords: kws, actions: r.actions.filter((a) => kws.includes(a.keyword)) });
   }
@@ -174,14 +191,12 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
     // that ranks better on it. Choices the team already made are kept.
     const assigned: Record<string, string> = {};
     for (const [k, u] of Object.entries(prev?.assigned || {})) if (all.some((p) => normU(p.url) === normU(u))) assigned[k] = u;
-    const best = new Map<string, { url: string; pos: number }>();
-    for (const p of fresh) for (const it of p.items) {
-      if (!it.keep || it.keyword in assigned) continue;
-      const pos = it.position ?? 999; const cur = best.get(it.keyword);
-      if (!cur || pos < cur.pos) best.set(it.keyword, { url: p.url, pos });
-    }
-    for (const [k, b] of best) assigned[k] = b.url;
-    const value: ServiceKws = { pages: all, assigned, confirmed_at: null };
+    const mentions: Record<string, string> = {};
+    for (const [k, u] of Object.entries(prev?.mentions || {})) if (!(k in assigned) && all.some((p) => normU(p.url) === normU(u))) mentions[k] = u;
+    const rec = recommended(fresh);
+    for (const [k, u] of Object.entries(rec.assigned)) if (!(k in assigned) && !(k in mentions)) assigned[k] = u;
+    for (const [k, u] of Object.entries(rec.mentions)) if (!(k in assigned) && !(k in mentions)) mentions[k] = u;
+    const value: ServiceKws = { pages: all, assigned, mentions, confirmed_at: null };
     await api.saveServiceKws(cid, value);
     return value;
   };
@@ -201,7 +216,7 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
       // An analysis made before this stage existed (it has a site map but no service keywords) continues as it was.
       if (!a?.hierarchy && !a?.service_kws?.confirmed_at) {
         if (!serviceList(client, pageOptions).length) {
-          await api.saveServiceKws(cid, { pages: [], assigned: {}, confirmed_at: new Date().toISOString() });
+          await api.saveServiceKws(cid, { pages: [], assigned: {}, mentions: {}, confirmed_at: new Date().toISOString() });
         } else {
           await runServiceStage(a?.service_kws ?? null);
           await refresh();
@@ -470,9 +485,18 @@ function ServicePagesBox({ cid, pageOptions, analysed, busy }: { cid: number; pa
   );
 }
 
-/** Stage 2 screen: per main service page, the keywords that may compete on it — the system's recommendation with
- *  its reason, the numbers, and the team's choice ("שייך לעמוד שירות" / "לא לשייך"). Nothing is decided for the team:
- *  the later stages follow only what is chosen here. */
+/** Stage 2 screen: per main service page, the keywords it ranks for — the system's recommendation with its
+ *  reasoning, the numbers, and the team's choice out of three: the page competes on the keyword ("שייך לעמוד שירות"),
+ *  it only mentions it and links to the page that owns it ("אזכור וקישור"), or neither ("לא לשייך").
+ *  Nothing is decided for the team: the later stages follow only what is chosen here. */
+const MODE_UI: Record<ServiceKwMode, { rec: string; badge: string }> = {
+  assign: { rec: "מומלץ: לשייך לעמוד השירות", badge: "bg-emerald-100 text-emerald-800" },
+  mention: { rec: "מומלץ: אזכור וקישור", badge: "bg-sky-100 text-sky-800" },
+  none: { rec: "מומלץ: לא לשייך", badge: "bg-slate-100 text-slate-600" },
+};
+/** More different topics than this linked out of one service page is too many outgoing links. */
+const MAX_MENTION_TOPICS = 4;
+
 function ServiceKwPanel({ cid, value, allKeywords, kwStats, busy, rebuilt, onContinue, onRetry, onSaved }: {
   cid: number; value: ServiceKws; allKeywords: string[]; kwStats: (k: string) => KwStat; busy: boolean;
   /** A site map already exists, so continuing rebuilds it and the open recommendations. */
@@ -481,6 +505,7 @@ function ServiceKwPanel({ cid, value, allKeywords, kwStats, busy, rebuilt, onCon
 }) {
   const [pages, setPages] = useState<ServiceKwPage[]>(value.pages);
   const [assigned, setAssigned] = useState<Record<string, string>>(value.assigned || {});
+  const [mentions, setMentions] = useState<Record<string, string>>(value.mentions || {});
   const [dirty, setDirty] = useState(false);
   const [saveErr, setSaveErr] = useState("");
   const [newKw, setNewKw] = useState<Record<string, string>>({});
@@ -488,16 +513,21 @@ function ServiceKwPanel({ cid, value, allKeywords, kwStats, busy, rebuilt, onCon
   const confirmed = !!value.confirmed_at;
   // Before the choice was confirmed every change is saved at once; afterwards it is kept here until
   // "המשך להשלמת הסריקה", because the saved choice is what the existing map and recommendations were built on.
-  const persist = (p: ServiceKwPage[], a: Record<string, string>) => {
-    setPages(p); setAssigned(a);
+  const persist = (p: ServiceKwPage[], a: Record<string, string>, m: Record<string, string>) => {
+    setPages(p); setAssigned(a); setMentions(m);
     if (confirmed) { setDirty(true); return; }
-    api.saveServiceKws(cid, { pages: p, assigned: a, confirmed_at: null }).then(() => { setSaveErr(""); onSaved(); }, (e) => setSaveErr((e as Error).message || "השמירה נכשלה"));
+    api.saveServiceKws(cid, { pages: p, assigned: a, mentions: m, confirmed_at: null }).then(() => { setSaveErr(""); onSaved(); }, (e) => setSaveErr((e as Error).message || "השמירה נכשלה"));
   };
   const sameUrl = (a: string, b: string) => normU(a) === normU(b);
-  const setChoice = (kw: string, url: string, on: boolean) => {
-    const a = { ...assigned };
-    if (on) a[kw] = url; else if (a[kw] && sameUrl(a[kw], url)) delete a[kw];
-    persist(pages, a);
+  const stateOf = (kw: string, url: string): ServiceKwMode =>
+    assigned[kw] && sameUrl(assigned[kw], url) ? "assign" : mentions[kw] && sameUrl(mentions[kw], url) ? "mention" : "none";
+  /** One page competes on a keyword, so a choice here replaces a choice made for it on another service page. */
+  const setChoice = (kw: string, url: string, mode: ServiceKwMode) => {
+    const a = { ...assigned }; const m = { ...mentions };
+    if (mode === "assign") { a[kw] = url; delete m[kw]; }
+    else if (mode === "mention") { m[kw] = url; delete a[kw]; }
+    else { if (a[kw] && sameUrl(a[kw], url)) delete a[kw]; if (m[kw] && sameUrl(m[kw], url)) delete m[kw]; }
+    persist(pages, a, m);
   };
   const addKeyword = (p: ServiceKwPage) => {
     const typed = (newKw[p.url] || "").trim();
@@ -508,35 +538,33 @@ function ServiceKwPanel({ cid, value, allKeywords, kwStats, busy, rebuilt, onCon
     const onThis = !!st.page && sameUrl(st.page, p.url);
     const item: ServiceKwItem = {
       keyword: kw, impressions: st.impressions, position: onThis ? st.position : null, page_impressions: 0,
-      best_page: st.page, best_position: st.position, keep: true, reason: "נוספה על ידך.", source: "manual",
+      best_page: st.page, best_position: st.position, keep: true, mode: "assign", reason: "נוספה על ידך.", source: "manual",
     };
     const next = pages.map((x) => (x.url === p.url && !x.items.some((i) => i.keyword === kw) ? { ...x, items: [...x.items, item] } : x));
     setNewKw((m) => ({ ...m, [p.url]: "" }));
-    persist(next, { ...assigned, [kw]: p.url });
+    const m = { ...mentions }; delete m[kw];
+    persist(next, { ...assigned, [kw]: p.url }, m);
   };
-  const acceptAll = () => {
-    const best = new Map<string, { url: string; pos: number }>();
-    for (const p of pages) for (const it of p.items) {
-      if (!it.keep) continue;
-      const pos = it.position ?? 999; const cur = best.get(it.keyword);
-      if (!cur || pos < cur.pos) best.set(it.keyword, { url: p.url, pos });
-    }
-    persist(pages, Object.fromEntries([...best].map(([k, b]) => [k, b.url])));
-  };
+  const acceptAll = () => { const r = recommended(pages); persist(pages, r.assigned, r.mentions); };
   const total = Object.keys(assigned).length;
+  const totalMentions = Object.keys(mentions).length;
   const failedPages = pages.filter((p) => p.error);
   const pageTitle = (u: string) => pages.find((p) => sameUrl(p.url, u))?.title || decodePath(u);
 
   return (
     <div className="space-y-5">
-      <div className="text-sm text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 leading-relaxed">
-        <b>מה מחליטים כאן:</b> אילו מילות מפתח יתחרו על כל עמוד שירות ראשי. לא כל מילה שעמוד שירות מדורג עליה צריכה להישאר בו: עמוד שירות חזק הוא עמוד ממוקד.
-        המערכת המליצה לכל מילה אם לשייך אותה, לפי כוונת המשתמש, המיקום של עמוד השירות מול עמודים אחרים והחשיפות, וכתבה למה. <b>ההחלטה שלך.</b>
-        {" "}מילה שתשייך תישאר בעמוד השירות, וההמלצות יחזקו אותו עליה. מילה שלא תשייך תשובץ בהמשך לפי כוונת המשתמש: למאמר, לעמוד אחר או לעמוד חדש.
-        {" "}<b>מיקום</b> = המיקום הממוצע של עמוד השירות עצמו בגוגל על המילה (1-10 = עמוד ראשון).
+      <div className="text-sm text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 leading-relaxed space-y-1.5">
+        <div><b>מה מחליטים כאן:</b> מה התפקיד של כל מילה בעמוד השירות. לכל מילה יש באתר עמוד אחד שמתחרה עליה. עמוד שירות חזק הוא עמוד ממוקד, ולכן לא כל מילה שהוא מדורג עליה צריכה להישאר בו.</div>
+        <ul className="list-disc pr-5 space-y-0.5">
+          <li><b className="text-emerald-800">שייך לעמוד שירות:</b> עמוד השירות מתחרה על המילה. היא תיכנס לכותרת, ל-H1 ולתוכן, וההמלצות יחזקו אותו עליה.</li>
+          <li><b className="text-sky-800">אזכור וקישור:</b> עמוד אחר מתחרה על המילה (מאמר, מדריך או עמוד חדש). בעמוד השירות תהיה רק פסקה קצרה שמזכירה את הנושא ומקשרת אליו, בלי המילה בכותרת או ב-H1.</li>
+          <li><b className="text-slate-700">לא לשייך:</b> המילה לא מופיעה בעמוד השירות, ותשובץ בהמשך לעמוד אחר לפי כוונת המשתמש.</li>
+        </ul>
+        <div>המערכת המליצה לכל מילה לפי כוונת המשתמש, גודל קבוצת המילים שלה והמיקום של עמוד השירות, וכתבה למה. <b>ההחלטה שלך.</b> לאיזה עמוד בדיוק תלך מילה שלא נשארת בעמוד השירות נקבע בהמשך, במפת האתר ובהמלצות.
+          {" "}<b>מיקום</b> = המיקום הממוצע של עמוד השירות עצמו בגוגל על המילה (1-10 = עמוד ראשון).</div>
       </div>
       <div className="flex items-center gap-2 flex-wrap text-sm">
-        <span className="font-semibold text-slate-800">{total} מילים משויכות ל-{pages.filter((p) => p.items.some((i) => assigned[i.keyword] && sameUrl(assigned[i.keyword], p.url))).length} עמודי שירות</span>
+        <span className="font-semibold text-slate-800">{total} מילים משויכות לעמודי שירות · {totalMentions} מילים באזכור וקישור</span>
         <button className="btn-secondary text-xs py-1 px-2" onClick={acceptAll} disabled={busy}>חזור להמלצות המערכת בכל העמודים</button>
         {saveErr && <span className="text-xs text-rose-700">{saveErr}</span>}
       </div>
@@ -549,7 +577,9 @@ function ServiceKwPanel({ cid, value, allKeywords, kwStats, busy, rebuilt, onCon
 
       {pages.filter((p) => !p.error).map((p) => {
         const rows = [...p.items].sort((a, b) => b.impressions - a.impressions);
-        const mine = rows.filter((i) => assigned[i.keyword] && sameUrl(assigned[i.keyword], p.url));
+        const mine = rows.filter((i) => stateOf(i.keyword, p.url) === "assign");
+        const linked = rows.filter((i) => stateOf(i.keyword, p.url) === "mention");
+        const topics = new Set(linked.map((i) => i.group || i.keyword)).size;
         const listId = `svc-kw-${p.url.length}-${rows.length}-${p.title.length}`;
         return (
           <div key={p.url} className={FRAME}>
@@ -557,8 +587,13 @@ function ServiceKwPanel({ cid, value, allKeywords, kwStats, busy, rebuilt, onCon
               <span className="badge bg-amber-100 text-amber-800 inline-flex items-center gap-0.5"><Star size={11} /> עמוד שירות ראשי</span>
               <span className="font-semibold text-slate-900">{p.title}</span>
               <a href={p.url} target="_blank" rel="noreferrer" className="text-sky-700 hover:underline inline-flex items-center gap-0.5 text-sm"><ExternalLink size={11} />{decodePath(p.url)}</a>
-              <span className="text-sm text-violet-900 mr-auto"><b>{mine.length}</b> מילים משויכות · {mine.reduce((n, i) => n + i.impressions, 0).toLocaleString("he-IL")} חשיפות</span>
+              <span className="text-sm text-violet-900 mr-auto"><b>{mine.length}</b> מילים משויכות · {mine.reduce((n, i) => n + i.impressions, 0).toLocaleString("he-IL")} חשיפות{linked.length > 0 && <> · <b>{linked.length}</b> באזכור וקישור</>}</span>
             </div>
+            {topics > MAX_MENTION_TOPICS && (
+              <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 mt-2">
+                בחרת "אזכור וקישור" ל-{topics} נושאים שונים בעמוד הזה. מעמוד שירות כדאי להוציא מעט קישורים (עד {MAX_MENTION_TOPICS} נושאים), רק כאלה שעוזרים לגולש להבין ולסמוך. שקול להעביר חלק ל"לא לשייך".
+              </div>
+            )}
             {rows.length === 0 ? (
               <p className="text-sm text-slate-500 mt-3">העמוד לא מדורג היום על אף מילה, והמערכת לא מצאה מילים מתאימות. אפשר להוסיף מילים ידנית למטה.</p>
             ) : (
@@ -574,12 +609,17 @@ function ServiceKwPanel({ cid, value, allKeywords, kwStats, busy, rebuilt, onCon
                   </tr></thead>
                   <tbody>
                     {rows.map((it) => {
-                      const home = assigned[it.keyword];
-                      const on = !!home && sameUrl(home, p.url);
-                      const elsewhere = home && !on ? home : null;
+                      const st = stateOf(it.keyword, p.url);
+                      const recMode = api.serviceKwMode(it);
+                      const elsewhere = st !== "none" ? null
+                        : assigned[it.keyword] ? `משויכת כרגע ל: ${pageTitle(assigned[it.keyword])}`
+                        : mentions[it.keyword] ? `אזכור וקישור בעמוד: ${pageTitle(mentions[it.keyword])}` : null;
                       const otherBest = it.best_page && !sameUrl(it.best_page, p.url);
+                      const btn = (mode: ServiceKwMode, label: string, on: string, off: string, title: string, first = false) => (
+                        <button className={`px-2 py-1 ${first ? "" : "border-r border-slate-300"} ${st === mode ? `${on} text-white font-medium` : `bg-white text-slate-600 ${off}`}`} disabled={busy} title={title} onClick={() => setChoice(it.keyword, p.url, mode)}>{label}</button>
+                      );
                       return (
-                        <tr key={it.keyword} className={`border-t border-slate-100 align-top ${on ? "bg-emerald-50/60" : ""}`}>
+                        <tr key={it.keyword} className={`border-t border-slate-100 align-top ${st === "assign" ? "bg-emerald-50/60" : st === "mention" ? "bg-sky-50/70" : ""}`}>
                           <td className="px-2 py-1.5 font-medium">{it.keyword}{it.source === "suggested" && <span className="badge bg-violet-100 text-violet-800 mr-1" title="העמוד עוד לא מדורג עליה. המערכת הציעה אותה כמילת שירות של העמוד">הצעה חדשה</span>}{it.source === "manual" && <span className="badge bg-slate-100 text-slate-600 mr-1">נוספה ידנית</span>}</td>
                           <td className="px-2 py-1.5 tabular-nums">{it.impressions.toLocaleString("he-IL")}</td>
                           <td className={`px-2 py-1.5 tabular-nums ${it.position == null ? "text-slate-400" : it.position <= 10 ? "text-emerald-700 font-medium" : it.position <= 20 ? "text-amber-700" : "text-slate-600"}`}>{it.position != null ? it.position.toFixed(1) : "לא מדורג"}</td>
@@ -589,15 +629,22 @@ function ServiceKwPanel({ cid, value, allKeywords, kwStats, busy, rebuilt, onCon
                               : <span className="text-emerald-700">עמוד השירות הזה</span>}
                           </td>
                           <td className="px-2 py-1.5 max-w-md">
-                            <span className={`badge ${it.keep ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-600"}`}>{it.keep ? "מומלץ לשייך" : "לא מומלץ לשייך"}</span>
-                            {it.reason && <div className="text-slate-600 mt-0.5 leading-relaxed">{it.reason}</div>}
+                            <span className={`badge ${MODE_UI[recMode].badge}`}>{MODE_UI[recMode].rec}</span>
+                            {it.reason && <div className="text-slate-700 mt-1 leading-relaxed">{it.reason}</div>}
+                            {it.group && (
+                              <div className="text-[11px] text-slate-500 mt-0.5">
+                                קבוצת כוונה: "{it.group}"{it.group_size ? ` · ${it.group_size} מילים` : ""}{it.group_impressions ? ` · ${it.group_impressions.toLocaleString("he-IL")} חשיפות` : ""}
+                              </div>
+                            )}
                           </td>
                           <td className="px-2 py-1.5 whitespace-nowrap">
                             <div className="inline-flex rounded-lg border border-slate-300 overflow-hidden">
-                              <button className={`px-2 py-1 ${on ? "bg-emerald-600 text-white font-medium" : "bg-white text-slate-600 hover:bg-emerald-50"}`} disabled={busy} onClick={() => setChoice(it.keyword, p.url, true)}>שייך לעמוד שירות</button>
-                              <button className={`px-2 py-1 border-r border-slate-300 ${!on ? "bg-slate-600 text-white font-medium" : "bg-white text-slate-600 hover:bg-slate-100"}`} disabled={busy} onClick={() => setChoice(it.keyword, p.url, false)}>לא לשייך</button>
+                              {btn("assign", "שייך לעמוד שירות", "bg-emerald-600", "hover:bg-emerald-50", "עמוד השירות יתחרה על המילה: כותרת, H1 ותוכן", true)}
+                              {btn("mention", "אזכור וקישור", "bg-sky-600", "hover:bg-sky-50", "עמוד אחר יתחרה על המילה. בעמוד השירות: פסקה קצרה וקישור אליו")}
+                              {btn("none", "לא לשייך", "bg-slate-600", "hover:bg-slate-100", "המילה לא תופיע בעמוד השירות ותשובץ לעמוד אחר לפי כוונה")}
                             </div>
-                            {elsewhere && <div className="text-[11px] text-amber-700 mt-0.5 whitespace-normal">משויכת כרגע ל: {pageTitle(elsewhere)}</div>}
+                            {st !== recMode && !elsewhere && it.source !== "manual" && <div className="text-[11px] text-amber-700 mt-0.5 whitespace-normal">בחרת אחרת מהמלצת המערכת</div>}
+                            {elsewhere && <div className="text-[11px] text-amber-700 mt-0.5 whitespace-normal">{elsewhere}</div>}
                           </td>
                         </tr>
                       );
@@ -620,11 +667,11 @@ function ServiceKwPanel({ cid, value, allKeywords, kwStats, busy, rebuilt, onCon
       <div className="sticky bottom-3 bg-white border-2 border-brand-300 rounded-xl shadow-lg px-4 py-3 flex items-center gap-3 flex-wrap">
         <div className="text-sm text-slate-700">
           {confirmed && !dirty ? "הבחירה הזו כבר אושרה, והמפה וההמלצות נבנו לפיה. שינוי כאן ידרוש בנייה מחדש."
-            : `סיימת? המערכת תבנה את מפת האתר ואת כל ההמלצות: ${total} המילים שקבעת לעמודי השירות, וכל ההצעות לשאר העמודים.`}
+            : `סיימת? המערכת תבנה את מפת האתר ואת כל ההמלצות: ${total} מילים שיתחרו על עמודי השירות, ${totalMentions} מילים שיקבלו בהם אזכור וקישור, וכל ההצעות לשאר העמודים.`}
           {rebuilt && (dirty || !confirmed) && <span className="text-amber-700"> מפת האתר וההמלצות הפתוחות ייבנו מחדש (החלטות שכבר אושרו נשמרות).</span>}
         </div>
         <button className="btn-primary mr-auto" disabled={busy || going || (confirmed && !dirty) || failedPages.length === pages.length}
-          onClick={async () => { setGoing(true); try { await onContinue({ pages, assigned, confirmed_at: value.confirmed_at }); } finally { setGoing(false); } }}>
+          onClick={async () => { setGoing(true); try { await onContinue({ pages, assigned, mentions, confirmed_at: value.confirmed_at }); } finally { setGoing(false); } }}>
           {busy || going ? <Loader2 size={16} className="animate-spin" /> : <ArrowLeft size={16} />} המשך להשלמת הסריקה
         </button>
       </div>

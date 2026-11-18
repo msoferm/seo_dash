@@ -16,6 +16,7 @@
  * action "rec_details": internal links (from → to, anchor, quoted/new text), title+meta and heading outlines for one recommendation.
  * Service pages ("money pages": auto-detected from the URL + clients.key_pages corrections) are always parent
  * pages in the site map, and recommendations strengthen them — a service keyword is never moved to an article.
+ * rev: 2026-11-18b (third state "mention": the service page only mentions the keyword and links to its owner page; internal-link rules; service-page role)
  * rev: 2026-11-18a (stage "service_kws": the team chooses which keywords compete on each main service page)
  * rev: 2026-11-17a
  */
@@ -50,6 +51,18 @@ const TOOLS: ToolDefinition[] = [
     input_schema: { type: "object", properties: { page: { type: "string", description: "מזהה עמוד (למשל P12) או כתובת URL / חלק מהנתיב" } }, required: ["page"] },
   },
 ];
+// What a main service page is for — shared by the chat, the analysis stages and the per-recommendation details.
+const SERVICE_ROLE =
+  "תפקידו של עמוד שירות ראשי: להפוך גולש שמחפש את השירות לפנייה. הוא מתמקד במילה ראשית אחת ובכמה וריאציות קרובות מאותה כוונה, ולא מנסה ללמד את כל הנושא. " +
+  "עמוד שירות טוב כולל: מענה ברור וישיר לכוונת הגולש כבר בפתיחה; למי השירות מתאים; מה כלול ואיך נראה התהליך; היתרונות ומה השירות חוסך; דוגמאות לעבודות; מה משפיע על המחיר; הוכחות אמינות (ניסיון, המלצות, לקוחות); " +
+  "טעויות נפוצות או מה קורה כשמוותרים על השירות — בניסוח ענייני שלא מאיים ולא מעורר התנגדות; שאלות נפוצות; והנעה ברורה לפעולה. " +
+  "מידע מעמיק, מדריכים, דוגמאות להורדה וכלים יושבים במאמרים ובעמודים ייעודיים, ועמוד השירות מקשר אליהם רק כשזה עוזר לגולש להחליט. ";
+const LINK_RULES =
+  "כללי קישורים פנימיים (חובה): " +
+  "(א) קישור פנימי נכתב רק כשהוא טבעי והגיוני: העמוד היוצא באמת עוסק בנושא, והקישור עוזר לגולש להמשיך — להבין מושג, לראות דוגמה או להגיע לשירות. כשאין קשר הגיוני לא מקשרים; עדיף מעט קישורים טובים על הרבה מאולצים. " +
+  "(ב) מעמוד שירות ראשי יוצאים מעט קישורים: רק קישור שמחזק את הזרימה של הגולש, בונה לו הבנה או אמון בבעל העסק (דוגמה, הסבר על מושג שנדרש להחלטה, עמוד שנקבע לו 'אזכור וקישור'). לא רשימת קישורים, ולא קישור לעמוד שמתחרה על מילות היעד של עמוד השירות. " +
+  "(ג) ככל שעמוד מקבל יותר חיפושים, הוא צריך לקבל יותר קישורים נכנסים מעמודים אחרים באתר: קודם כל עמודי השירות הראשיים, ואחריהם עמודים פנימיים עם הרבה חשיפות — יותר מעמוד פנימי רגיל. " +
+  "(ד) טקסט הקישור הוא מילת היעד של עמוד היעד או וריאציה טבעית שלה, משולב במשפט; אותו טקסט קישור לא מפנה לשני עמודים שונים. ";
 // Chat-only tools — keep the chat and the combined analysis in sync.
 const CHAT_TOOLS: ToolDefinition[] = [
   {
@@ -203,6 +216,23 @@ Deno.serve(async (req) => {
       }
     }
     const assignedOf = (u: string | null | undefined) => (u ? [...assigned.entries()].filter(([, x]) => norm(x) === norm(u)).map(([k]) => k) : []);
+    // "אזכור וקישור": the service page does not compete on the keyword. Another page owns it (article / guide / new
+    // page), and the service page only mentions the topic in a short paragraph that links to that page.
+    const mentions = new Map<string, string>();
+    if (svcConfirmed) {
+      for (const [k, u] of Object.entries(svcKw.mentions || {})) {
+        const real = typeof u === "string" ? servicePages.find((s) => pathKey(s) === pathKey(u)) : null;
+        if (real && byKw.has(k) && !assigned.has(k)) mentions.set(k, real);
+      }
+    }
+    const mentionsOf = (u: string | null | undefined) => (u ? [...mentions.entries()].filter(([, x]) => norm(x) === norm(u)).map(([k]) => k) : []);
+    // How many incoming internal links a page deserves: the more it is searched for, the more links it should get.
+    const pageTotal = (u: string) => (byPage.get(norm(u)) || []).reduce((s, r) => s + r.impressions, 0);
+    const pageTotals = [...byPage.values()].map((rs) => rs.reduce((s, r) => s + r.impressions, 0)).filter((n) => n > 0).sort((a, b) => a - b);
+    const strongFrom = pageTotals.length >= 4 ? pageTotals[Math.floor(pageTotals.length * 0.75)] : Infinity;
+    const linkPriority = (u: string) => (isService(u)
+      ? (pageTotal(u) >= strongFrom ? "גבוהה מאוד (עמוד שירות ראשי עם הרבה חיפושים)" : "גבוהה (עמוד שירות ראשי)")
+      : pageTotal(u) >= strongFrom ? "גבוהה (עמוד פנימי עם הרבה חיפושים)" : "רגילה");
 
     const targetLabel = (term: string) => {
       const t = targetByKw.get(term);
@@ -264,6 +294,10 @@ Deno.serve(async (req) => {
         `\n=== מילות היעד שהצוות קבע לכל עמוד שירות ראשי (החלטה מחייבת) ===`,
         ...servicePages.map((u) => `${idOf(u)}: ${assignedOf(u).join(", ") || "לא נקבעו מילים"}`),
       ] : []),
+      ...(mentions.size ? [
+        `\n=== מילים שהצוות קבע להן "אזכור וקישור" (עמוד השירות רק מזכיר אותן ומקשר לעמוד שמתחרה עליהן — החלטה מחייבת) ===`,
+        ...servicePages.filter((u) => mentionsOf(u).length).map((u) => `${idOf(u)}: ${mentionsOf(u).join(", ")}`),
+      ] : []),
       `\n=== מילות מפתח מ-Search Console (${from} עד ${to}) — ${kws.length} סה"כ, מוצגות ${Math.min(kws.length, MAX_KW_IN_SNAPSHOT)} המובילות בחשיפות ===`,
       `פורמט: מילה | ח=חשיפות ק=קליקים | עמודים מדורגים: מזהה(מ=מיקום ממוצע, ח, ק) | החלטת יעד. מילים "מקובץ שהועלה בלבד" הגיעו מקובץ Search Console שהועלה (ללא פילוח לפי עמוד) — הנתונים שלהן מצטברים לתקופת הקובץ.`,
       ...kws.slice(0, MAX_KW_IN_SNAPSHOT).map((k) => kwLine(k)),
@@ -302,6 +336,10 @@ Deno.serve(async (req) => {
             : "(1) מילים עם כוונת שירות/רכישה (שם השירות, מחיר, חברה/איש מקצוע, 'שירות X') שייכות לעמוד השירות — גם אם היום מאמר או עמוד הבית מדורגים עליהן טוב יותר; חשיפות נמוכות של עמוד שירות הן בעיה שצריך לפתור, לא סיבה לוותר עליו. " +
           "(2) לעולם אל תמליץ להעביר מילת שירות מעמוד שירות אל מאמר. כשמאמר מתחרה בעמוד השירות — מחזקים את עמוד השירות (תוכן, כותרת, קישורים פנימיים מהמאמר עם מילת השירות כעוגן) וממקדים את המאמר בכוונת המידע שלו. " +
           "(3) מאמרים ומדריכים הם עמודי בן שתומכים בעמוד השירות ומקשרים אליו. ") +
+          (mentions.size
+            ? "(4) מילים שהצוות קבע להן 'אזכור וקישור' (הרשימה למטה): העמוד שמתחרה עליהן הוא עמוד אחר — מאמר, מדריך, עמוד קיים או עמוד חדש — ולא עמוד השירות. בעמוד השירות הן מקבלות רק פסקה קצרה או כותרת משנה (לא H1 ולא title) עם קישור אל העמוד הזה, והעמוד הזה מקשר חזרה לעמוד השירות. "
+            : "") +
+          SERVICE_ROLE + LINK_RULES +
           "זהירות (חובה): אל תמליץ למחוק עמוד, להפנות 301 או לשנות כתובת של עמוד שמדורג ומקבל חשיפות, בלי לכתוב במפורש את הסיכון ומה בודקים קודם; בספק — עדיף לחזק ולקשר מאשר למחוק. " +
           "לרשותך תמונת מצב מלאה של נתוני הלקוח (למטה). התבסס עליה ועל הכלים — אל תמציא מספרים, עמודים או מילים. " +
           "למילים שלא מופיעות בתמונת המצב השתמש ב-search_keywords; לפרטים מלאים על עמוד (כולל ניתוח כוונה מלא) השתמש ב-get_page.\n" +
@@ -439,7 +477,7 @@ Deno.serve(async (req) => {
       if (!rec) return errorResponse("ההמלצה לא נמצאה", 404);
       const hubs: any[] = analysisRow?.hierarchy?.hubs || [];
       const hub = hubs.find((h) => h.name === rec.hub);
-      const recKws: string[] = (rec.keywords || []).filter((k: string) => byKw.has(k));
+      const recKws: string[] = ((rec.keywords || []).length ? rec.keywords : rec.mention_keywords || []).filter((k: string) => byKw.has(k));
       const targetUrls = [...new Set([...(rec.pages || []), ...(rec.actions || []).map((a: any) => a.page_url)].filter(Boolean))] as string[];
       const newTitle = rec.new_page_title || ((rec.actions || []).some((a: any) => !a.page_url) ? "עמוד חדש" : "");
       const cand = new Set<string>();
@@ -452,7 +490,7 @@ Deno.serve(async (req) => {
         const c = crawlByUrl.get(k); const url = c?.url || pageUrl.get(pageId.get(k) || "") || k;
         const rs = (byPage.get(k) || []).slice().sort((a, b) => b.impressions - a.impressions);
         return `--- ${idOf(url)} ${decodePath(url)}${isService(url) ? " (★ עמוד שירות ראשי)" : ""} ---\n` +
-          `title היום: ${c?.title || "—"} | meta היום: ${c?.meta_description || "—"} | H1: ${c?.h1 || "—"} | ${rs.reduce((s, r) => s + r.impressions, 0)} חשיפות\n` +
+          `title היום: ${c?.title || "—"} | meta היום: ${c?.meta_description || "—"} | H1: ${c?.h1 || "—"} | ${rs.reduce((s, r) => s + r.impressions, 0)} חשיפות | עדיפות לקישורים נכנסים: ${linkPriority(url)}\n` +
           `מדורג על: ${rs.slice(0, 10).map((r) => `${r.term} (מיקום ${r.position}, ${r.impressions} חשיפות)`).join("; ") || "—"}\n` +
           (elemText(c) ? `[${elemText(c)}]\n` : "") +
           `טקסט: ${c?.content_text ? String(c.content_text).slice(0, 2500) : "לא נסרק"}`;
@@ -464,14 +502,18 @@ Deno.serve(async (req) => {
         `שיוך המילים: ${(rec.actions || []).map((a: any) => `${a.keyword} → ${a.page_url ? idOf(a.page_url) : `עמוד חדש "${newTitle}"`}`).join("; ") || "—"}\n` +
         (hub ? `עמוד האב של ההמלצה: "${hub.name}" ${hub.page_url ? idOf(hub.page_url) : `(עמוד חדש "${hub.new_title}")`}; עמודי הבן: ${(hub.children || []).map((c: any) => `${c.name} ${c.page_url ? idOf(c.page_url) : `(חדש "${c.new_title}")`}`).join(", ") || "—"}\n` : "") +
         `\nעמודים רלוונטיים (טקסט מהסריקה):\n${[...cand].slice(0, 10).map(pageBlock).join("\n\n")}\n\n` +
+        (rec.bridge
+          ? "שים לב — זו המלצת 'אזכור וקישור': עמוד השירות לא מתחרה על המילים האלה. בחלק 1 החזר רק שני קישורים: מעמוד השירות אל העמוד הייעודי (אם אין בעמוד השירות משפט מתאים — כתוב ב-new_text פסקה קצרה וטבעית של 2–3 משפטים שמזכירה את הנושא וכוללת את טקסט הקישור), ומהעמוד הייעודי חזרה אל עמוד השירות עם שם השירות כטקסט הקישור. " +
+            "בחלק 2 ו-3: אל תכניס את המילים האלה ל-title או ל-H1 של עמוד השירות; כותרת, תיאור ומבנה כותרות — רק לעמוד הייעודי.\n\n"
+          : "") +
         "המשימה — שלושה חלקים:\n" +
         "1. קישורים פנימיים שכדאי להוסיף באתר כדי לחזק את העמודים של ההמלצה, לפי חוקי הקידום: " +
         "קשר מעמודים חזקים ורלוונטיים (חשיפות גבוהות, נושא קרוב) אל העמוד שמחזקים; עמוד בן ↔ עמוד האב שלו; עמודי שירות (★) הם היעד המועדף לקישורים ממאמרים, ומילת שירות כעוגן מפנה תמיד לעמוד השירות ולא למאמר;עמוד שמאחדים/מעבירים ממנו מילה — מקשר לעמוד היעד עם המילה כעוגן; " +
         "טקסט העוגן = מילת היעד של עמוד היעד או וריאציה טבעית שלה, ולעולם לא אותו עוגן לשני עמודים שונים (זה יוצר קניבליזציה); לא לקשר עמוד לעצמו; קישור אחד לכל זוג עמודים; עדיף קישור בתוך פסקה על פני תפריט/פוטר. " +
         "לכל קישור: אם בטקסט של העמוד היוצא יש משפט קיים שאפשר להפוך בו מילים לקישור — העתק אותו מילה במילה ל-existing_text (רק משפט שבאמת מופיע בטקסט למעלה). אם אין — כתוב ב-new_text משפט קצר וטבעי להוספה לעמוד היוצא, שכולל את העוגן. " +
-        "כשעמוד היעד עוד לא קיים (עמוד חדש) — to = \"new\". 4–10 קישורים, החשובים ביותר קודם.\n" +
+        "כשעמוד היעד עוד לא קיים (עמוד חדש) — to = \"new\". עד 8 קישורים, החשובים ביותר קודם, ורק קישורים טבעיים שגולש אמיתי היה רוצה ללחוץ עליהם — אם אין קשר הגיוני בין העמודים, החזר פחות. רוב הקישורים צריכים להיכנס אל עמודים עם עדיפות גבוהה לקישורים נכנסים (מצוינת ליד כל עמוד). מעמוד שירות ראשי (★) יוצאים לכל היותר שני קישורים, ורק כאלה שעוזרים לגולש להבין או לסמוך — אם אין כזה, אל תוציא ממנו קישור.\n" +
         "2. כותרת (title) ותיאור מטא לכל עמוד של ההמלצה (קיים וחדש): התאמה מדויקת לכוונת הגולש, מילת המפתח הראשית בתחילת הכותרת, הבטחה/יתרון ברור שמגדיל הקלקות. title עד 60 תווים, meta 140–155 תווים עם קריאה לפעולה. אם הקיים כבר טוב — אל תציע לשנות אותו.\n" +
-        "3. מבנה כותרות (H1/H2/H3) לכל עמוד תוכן שצריך לכתוב או לשכתב בהמלצה (עמוד חדש, או עמוד קיים שמחזקים), שעונה על כוונת המשתמש ומשלב את המילים; ומה העמוד חייב לכלול.\n\n" +
+        "3. מבנה כותרות (H1/H2/H3) לכל עמוד תוכן שצריך לכתוב או לשכתב בהמלצה (עמוד חדש, או עמוד קיים שמחזקים), שעונה על כוונת המשתמש ומשלב את המילים; ומה העמוד חייב לכלול. כשהעמוד הוא עמוד שירות ראשי (★) — בנה את המבנה לפי 'תפקידו של עמוד שירות ראשי' שלמעלה, ואל תכניס ל-H1 שלו מילים שנקבע להן 'אזכור וקישור'.\n\n" +
         'החזר JSON בלבד: {"links":[{"reason":"<למה הקישור, משפט אחד>","from":"<מזהה העמוד היוצא>","to":"<מזהה עמוד היעד או new>","anchor":"<טקסט העוגן>","existing_text":"<משפט קיים מילה במילה או ריק>","new_text":"<משפט להוספה או ריק>"}],' +
         '"meta":[{"page":"<מזהה או new>","new_title":"<כותרת>","new_meta":"<תיאור>","why":"<למה זה מתאים לכוונה ויביא יותר הקלקות>"}],' +
         '"outlines":[{"page":"<מזהה או new>","h1":"<H1>","sections":[{"h2":"<H2>","h3":["<H3>"]}],"must_include":["<מה חייב להיות בעמוד>"]}]}. ' +
@@ -484,6 +526,7 @@ Deno.serve(async (req) => {
       // contain the anchor) becomes a sentence to add; one anchor never points at two pages; one link per page pair.
       const flat = (t: string) => String(t || "").replace(/[\s ]+/g, " ").replace(/["'״׳“”‘’]/g, "").trim().toLowerCase();
       const anchorTo = new Map<string, string>();
+      const svcOut = new Map<string, number>();
       const pairs = new Set<string>();
       const links = parseObj(raw, "links").map((l: any) => {
         const from = pageOf(l.from), toU = pageOf(l.to);
@@ -498,6 +541,12 @@ Deno.serve(async (req) => {
           const tk = l.to_url ? norm(l.to_url) : "new", ak = flat(l.anchor), pk = `${norm(l.from_url)}>${tk}`;
           if (pairs.has(pk) || (anchorTo.has(ak) && anchorTo.get(ak) !== tk)) return false;
           pairs.add(pk); anchorTo.set(ak, tk); return true;
+        })
+        .filter((l: any) => {
+          if (!isService(l.from_url)) return true;
+          const k = norm(l.from_url); const n = svcOut.get(k) || 0;
+          if (n >= 2) return false;
+          svcOut.set(k, n + 1); return true;
         });
       const meta = parseObj(raw, "meta").map((m: any) => {
         const u = pageOf(m.page); const c = u ? crawlByUrl.get(norm(u)) : null;
@@ -567,49 +616,72 @@ Deno.serve(async (req) => {
         for (const t of targets || []) if (t.page_url && norm(t.page_url) === pk && byKw.has(t.keyword) && !source.has(t.keyword)) source.set(t.keyword, "target");
         const list = [...source.keys()].map((k) => byKw.get(k)).filter((k): k is KwAgg => !!k && clusterOf.get(k.term)?.id !== "C_IRR")
           .sort((a, b) => b.impressions - a.impressions).slice(0, 60);
-        const item = (k: KwAgg, keep: boolean, reason: string, src: string) => {
+        const MODES = ["assign", "mention", "none"];
+        const groupInfo = new Map<string, { name: string; stage: string; intent: string; size: number; impressions: number; others: string }>();
+        for (const c of clusters) {
+          const ks: KwAgg[] = c.keywords.map((x: string) => byKw.get(x)).filter(Boolean);
+          const perPage = new Map<string, number>();
+          for (const k of ks) { const t = k.pages[0]; if (t && norm(t.page) !== pk) perPage.set(t.page, (perPage.get(t.page) || 0) + t.impressions); }
+          const others = [...perPage.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([u, n]) => `${idOf(u)} ${decodePath(u)}${isService(u) ? " ★" : ""} (ח${n})`).join(", ");
+          groupInfo.set(c.id, { name: String(c.name || ""), stage: String(c.stage || ""), intent: String(c.intent || ""), size: ks.length, impressions: ks.reduce((s, x) => s + x.impressions, 0), others });
+        }
+        const item = (k: KwAgg, mode: string, reason: string, src: string) => {
           const own = k.pages.find((r) => norm(r.page) === pk); const top = k.pages[0];
+          const g = groupInfo.get(clusterOf.get(k.term)?.id);
           return {
             keyword: k.term, impressions: k.impressions, position: own ? own.position : null, page_impressions: own ? own.impressions : 0,
             best_page: top ? top.page : null, best_position: top ? top.position : (k.file?.position ?? null),
-            keep, reason: unId(reason).slice(0, 400), source: src,
+            keep: mode === "assign", mode, reason: unId(reason).slice(0, 600), source: src,
+            group: g?.name || "", group_size: g?.size || 0, group_impressions: g?.impressions || 0,
           };
         };
         const line = (k: KwAgg, i: number) => {
           const own = k.pages.find((r) => norm(r.page) === pk); const top = k.pages[0]; const c = clusterOf.get(k.term);
           return `${i}. ${k.term} | סה"כ ח${k.impressions} | בעמוד הזה: ${own ? `מ${own.position} ח${own.impressions}` : "לא מדורג (נקבע כיעד)"} | העמוד המוביל היום: ${top ? `${idOf(top.page)} מ${top.position}` : "—"}` +
-            `${k.pages.length > 1 ? ` | ${k.pages.length} עמודים מדורגים` : ""}${c ? ` | קבוצה: "${c.name}" (${c.stage || "—"})` : ""}`;
+            `${k.pages.length > 1 ? ` | ${k.pages.length} עמודים מדורגים` : ""}${c ? ` | קבוצה: ${c.id}` : ""}`;
         };
+        const usedGroups = [...new Set(list.map((k) => clusterOf.get(k.term)?.id).filter(Boolean))] as string[];
+        const groupLines = usedGroups.map((id) => {
+          const g = groupInfo.get(id)!;
+          return `${id} "${g.name}" (${g.stage || "—"}) — ${g.intent} | ${g.size} מילים, ח${g.impressions} בסך הכול | עמודים אחרים שמדורגים על הקבוצה: ${g.others || "אין"}`;
+        });
         const c0 = crawlByUrl.get(pk);
         const ask =
           `שלב 2 — מילות היעד של עמוד שירות ראשי. עמוד השירות: ${idOf(target)} = ${decodePath(target)}${c0?.h1 || c0?.title ? ` ("${c0.h1 || c0.title}")` : ""}.\n` +
           `שאר עמודי השירות של העסק: ${servicePages.filter((u) => u !== target).map((u) => `${idOf(u)} ${decodePath(u)}`).join(", ") || "—"}.\n` +
           (c0?.content_text ? `תוכן העמוד (מהסריקה):\n${String(c0.content_text).slice(0, 5000)}\n\n` : "") +
-          "המטרה: לקבוע אילו מילות מפתח צריכות להתחרות על העמוד הזה. לא כל מילה שהעמוד מדורג עליה צריכה להישאר בו. עמוד שירות חזק הוא עמוד ממוקד: " +
-          "מילים עם כוונת שירות/רכישה של השירות הזה (שם השירות, מחיר, חברה/איש מקצוע, הזמנת השירות) — לשייך אליו, גם אם היום מאמר או עמוד אחר מדורג עליהן טוב יותר. " +
-          "מילים עם כוונת מידע (מה זה, איך עושים, דוגמה, מדריך, טופס להורדה), מילים של שירות אחר (ראה שאר עמודי השירות), או מילים שעמוד אחר באתר עונה עליהן טוב יותר — לא לשייך: עדיף שעמוד אחר (מאמר, מדריך, עמוד חדש) יענה עליהן ויקשר אל עמוד השירות. " +
-          "שקול לכל מילה: כוונת המשתמש, המיקום של עמוד השירות עליה מול עמודים אחרים באתר, החשיפות, והאם הוספתה תטשטש את המיקוד של העמוד.\n" +
+          "המטרה: לקבוע לכל מילה מה התפקיד שלה בעמוד השירות הזה. לכל מילה יש באתר עמוד אחד שמתחרה עליה; עמוד אחר יכול רק להזכיר אותה ולקשר אליו. לא כל מילה שהעמוד מדורג עליה צריכה להישאר בו: עמוד שירות חזק הוא עמוד ממוקד. שלוש אפשרויות:\n" +
+          "assign = לשייך לעמוד השירות. כוונת שירות/רכישה של השירות הזה (שם השירות, מחיר, חברה/איש מקצוע, הזמנת השירות). המילה נכנסת לכותרת, ל-H1 ולתוכן והעמוד מתחרה עליה — גם אם היום מאמר או עמוד אחר מדורג עליה טוב יותר.\n" +
+          "mention = אזכור וקישור. הנושא קשור ישירות לשירות, אבל המחפש רוצה מידע, דוגמה, כלי או מדריך (מה זה, איך עושים, דוגמה, אקסל, טופס להורדה). עמוד ייעודי — מאמר/מדריך קיים או עמוד חדש — יתחרה עליה, ובעמוד השירות תהיה רק פסקה קצרה שמזכירה את הנושא ומקשרת אליו. " +
+          "בחר כך רק כשהאזכור באמת עוזר למי ששוקל להזמין את השירות (מבין מושג, רואה דוגמה, מקבל אמון). מעמוד שירות יוצאים מעט קישורים: לכל היותר 3–4 נושאים (קבוצות) שונים בעמוד אחד, החשובים ביותר; לשאר — none.\n" +
+          "none = לא לשייך. מילה של שירות אחר (ראה שאר עמודי השירות), נושא שלא שייך לעמוד, או כוונת מידע שאזכור שלה לא יועיל לקורא של עמוד השירות. היא תשובץ בהמשך לעמוד אחר לפי כוונת המשתמש.\n" +
+          "איך מכריעים — שלוש שאלות לכל מילה: (1) כוונה: האם מי שמחפש אותה יהיה מרוצה מעמוד שמוכר את השירות? " +
+          "(2) קבוצה: כמה מילים וחשיפות יש בקבוצת הכוונה שלה, והאם כבר יש באתר עמוד אחר שמדורג עליה (ראה 'קבוצות הכוונה' למטה). קבוצה גדולה מצדיקה עמוד ייעודי; מילה בודדת עם מעט חשיפות עדיף לשלב בעמוד קיים. " +
+          "(3) מיקום: מילה שעמוד השירות מדורג עליה במקומות 1–3 היא נכס — אל תוציא אותה ממנו אלא אם הכוונה שונה בבירור, וכתוב את הסיכון בנימוק. מיקום 8–20 עם כוונה שלא מתאימה מרמז שגוגל לא רואה בעמוד השירות תשובה טובה למילה. " +
+          "היה עקבי: מילים מאותה קבוצת כוונה מקבלות בדרך כלל אותה החלטה.\n\n" +
+          (groupLines.length ? `קבוצות הכוונה של המילים שברשימה:\n${groupLines.join("\n")}\n\n` : "") +
           (list.length ? `המילים לבדיקה (העמוד מדורג עליהן היום או שהן נקבעו לו כיעד):\n${list.map(line).join("\n")}\n\n` : "העמוד לא מדורג היום על אף מילה ואין לו מילות יעד.\n\n") +
-          "לכל מילה ברשימה החזר keep (true = לשייך לעמוד השירות, false = לא לשייך) ונימוק קצר במילים פשוטות (עד 15 מילים; בלי קיצורים כמו ח/מ ובלי מזהים כמו P8 — כתוב נתיב עמוד). " +
+          "לכל מילה ברשימה החזר mode (assign / mention / none) ונימוק (reason): משפט עד שניים, עד 30 מילים, במילים פשוטות, שמסביר את הבחירה — מה כוונת המחפש, מה אומרים המיקום והחשיפות, ואם המילה לא נשארת בעמוד השירות: לאן היא הולכת (נתיב של עמוד קיים, או 'עמוד חדש על…'). בלי קיצורים כמו ח/מ ובלי מזהים כמו P8 או C4 — כתוב נתיב עמוד ושם קבוצה. " +
           "בנוסף, ב-add: עד 8 מילים מתוך הנתונים שאינן ברשימה (העמוד עוד לא מדורג עליהן) אבל הן מילות שירות מובהקות של העמוד הזה שכדאי שיתחרה עליהן — בדיוק כפי שהן כתובות בנתונים.\n" +
-          'החזר JSON בלבד: {"items":[{"i":0,"keep":true,"reason":"<נימוק>"}],"add":[{"keyword":"<מילה>","reason":"<נימוק>"}]}';
-        const resp = await callWithRetry(ask, 6000);
+          'החזר JSON בלבד: {"items":[{"i":0,"mode":"assign","reason":"<נימוק>"}],"add":[{"keyword":"<מילה>","reason":"<נימוק>"}]}';
+        const resp = await callWithRetry(ask, 8000);
         const text = textOf(resp);
         const answers = parseObj(text, "items");
         const adds = (() => { try { const j = extractJson(text); return Array.isArray(j?.add) ? j.add : []; } catch { return []; } })();
         const got = new Map<number, any>();
         for (const a of answers) { const i = parseInt(a?.i); if (i >= 0 && i < list.length && !got.has(i)) got.set(i, a); }
+        const modeOf = (a: any) => (MODES.includes(String(a?.mode)) ? String(a.mode) : a?.keep === true ? "assign" : "none");
         const items = list.map((k, i) => {
           const a = got.get(i);
-          return a ? item(k, a.keep === true, String(a.reason || ""), source.get(k.term) || "ranking")
-            : item(k, false, "המערכת לא החזירה המלצה למילה הזו — החלט ידנית.", source.get(k.term) || "ranking");
+          return a ? item(k, modeOf(a), String(a.reason || ""), source.get(k.term) || "ranking")
+            : item(k, "none", "המערכת לא החזירה המלצה למילה הזו — החלט ידנית.", source.get(k.term) || "ranking");
         });
         const have = new Set(list.map((k) => k.term));
         for (const a of adds.slice(0, 8)) {
           const k = realKw(a?.keyword); const agg = k ? byKw.get(k) : null;
           if (!agg || have.has(agg.term) || clusterOf.get(agg.term)?.id === "C_IRR") continue;
           have.add(agg.term);
-          items.push(item(agg, true, String(a.reason || ""), "suggested"));
+          items.push(item(agg, "assign", String(a.reason || ""), "suggested"));
         }
         return jsonResponse({ page: { url: target, title: c0?.h1 || c0?.title || decodePath(target), items }, stop: resp.stop_reason });
       }
@@ -629,6 +701,10 @@ Deno.serve(async (req) => {
               (svcConfirmed
                 ? `מילות היעד שהצוות קבע לכל עמוד שירות: ${servicePages.map((u) => `${idOf(u)}: ${assignedOf(u).join(", ") || "לא נקבעו"}`).join(" ; ")}. ` +
                   "קבוצת כוונה שעיקר המילים שלה הן מילות יעד של עמוד שירות — שייכת לעמוד האב הזה עצמו. קבוצה שהמילים שלה לא נקבעו לעמוד שירות לא חייבת לשבת על עמוד השירות: שבץ אותה לפי כוונת המשתמש — כעמוד בן שלו (מאמר/מדריך קיים או עמוד חדש) או תחת עמוד אב אחר.\n"
+                  + (mentions.size
+                    ? `מילים שהצוות קבע להן "אזכור וקישור": ${servicePages.filter((u) => mentionsOf(u).length).map((u) => `${idOf(u)}: ${mentionsOf(u).join(", ")}`).join(" ; ")}. ` +
+                      "קבוצת כוונה שעיקר המילים שלה ברשימה הזו לא יושבת על עמוד השירות עצמו: שבץ אותה כעמוד בן שלו — עמוד קיים שמתאים לכוונה (מאמר/מדריך) או עמוד חדש — כי עמוד השירות רק יזכיר את הנושא ויקשר אליו.\n"
+                    : "")
                 : "")
             : "") +
           "\n" +
@@ -671,6 +747,24 @@ Deno.serve(async (req) => {
           const c = crawlByUrl.get(norm(u));
           hubs.push({ id: "", name: c?.h1 || c?.title || decodePath(u), page_url: u, new_title: "", clusters: [], why: "עמוד שירות ראשי של העסק שאין לו עדיין קבוצת מילים משלו בנתוני החיפוש — צריך לקבוע לו מילות יעד ולחזק אותו.", children: [], alternatives: [] });
         }
+        // "אזכור וקישור" safety net: a group that sits directly on a service page although the team gave that page none
+        // of its keywords (and marked some "mention") gets a page of its own under the service page.
+        if (mentions.size) {
+          for (const h of hubs) {
+            if (!h.page_url || !isService(h.page_url)) continue;
+            const stay: string[] = [];
+            for (const id of h.clusters) {
+              const c = clusters.find((x: any) => x.id === id);
+              const ks: string[] = c?.keywords || [];
+              const nAssign = ks.filter((k) => { const u = assigned.get(k); return !!u && norm(u) === norm(h.page_url); }).length;
+              const nMention = ks.filter((k) => { const u = mentions.get(k); return !!u && norm(u) === norm(h.page_url); }).length;
+              if (c && nAssign === 0 && nMention > 0) {
+                h.children.push({ name: c.name, page_url: null, new_title: c.name, clusters: [id], why: "קבעתם למילים של הקבוצה הזו \"אזכור וקישור\": עמוד השירות רק מזכיר את הנושא ומקשר, ולכן הקבוצה צריכה עמוד משלה. בהמלצות ייקבע אם עמוד קיים מתאים לה או שצריך עמוד חדש." });
+              } else stay.push(id);
+            }
+            h.clusters = stay;
+          }
+        }
         // Groups the AI left out of the map stay visible instead of disappearing.
         const leftover = clusters.filter((c: any) => c.id !== "C_IRR" && !seenCl.has(c.id)).map((c: any) => c.id);
         if (leftover.length) hubs.push({ id: "", name: "קבוצות שלא שובצו במפה", page_url: null, new_title: "", clusters: leftover, why: "ה-AI לא שיבץ את הקבוצות האלה לעמוד — כדאי לבדוק ידנית.", children: [], alternatives: [], unplaced: true });
@@ -690,6 +784,20 @@ Deno.serve(async (req) => {
         const hub = hubs.find((h) => h.id === baseId);
         if (!hub && hubId !== "SITE") return errorResponse("עמוד אב לא נמצא", 400);
         const pageRef = (u: string | null, t: string) => (u ? idOf(u) : `עמוד חדש "${t}"`);
+        // The page that owns a "mention" keyword according to the site map (null = the map left its group on the service page itself).
+        const clusterIdOf = new Map<string, string>();
+        for (const c of clusters) for (const k of c.keywords) clusterIdOf.set(k, c.id);
+        const mentionOwner = (k: string, home: string): { url: string | null; title: string } | null => {
+          const id = clusterIdOf.get(k); if (!id) return null;
+          for (const h of hubs) {
+            for (const n of [h, ...(h.children || [])]) {
+              if (!(n.clusters || []).includes(id)) continue;
+              if (n.unplaced || (n.page_url && norm(n.page_url) === norm(home))) return null;
+              return { url: n.page_url || null, title: n.page_url ? "" : String(n.new_title || n.name || "עמוד חדש") };
+            }
+          }
+          return null;
+        };
         let scope: string;
         if (hub) {
           const cl = (ids: string[]) => clusters.filter((c) => ids.includes(c.id));
@@ -709,6 +817,11 @@ Deno.serve(async (req) => {
                   ? `מילות היעד שהצוות קבע לו: ${assignedOf(hub.page_url).map((k) => { const a = byKw.get(k); return a ? `${k} [ח${a.impressions}${a.pages[0] ? `, ${idOf(a.pages[0].page)} מ${a.pages[0].position}` : ""}]` : k; }).join("; ")}. ` +
                     "חובה לכלול המלצה אחת לפחות שמחזקת את עמוד השירות על המילים האלה (ב-actions: כל מילת יעד → העמוד הזה): מה חסר בתוכן שלו מול כוונת מי שמחפש את השירות (לפי הטקסט המלא שלמעלה), ואילו עמודים צריכים לקשר אליו ובאיזה טקסט קישור. אם עמוד אחר מדורג היום טוב ממנו על מילת יעד — מחזקים את עמוד השירות וממקדים את העמוד האחר בכוונה שלו. "
                   : "הצוות לא קבע לו מילות יעד — כתוב המלצה מסוג site_strategy (העמוד ב-pages) שמסבירה מה חסר כדי שיהיה לו מיקוד. ") +
+                (mentionsOf(hub.page_url).length
+                  ? `מילים שהצוות קבע להן "אזכור וקישור" בעמוד השירות הזה: ${mentionsOf(hub.page_url).map((k) => { const a = byKw.get(k); const o = mentionOwner(k, hub.page_url); return `${k}${a ? ` [ח${a.impressions}]` : ""} → ${o ? pageRef(o.url, o.title) : "עוד אין לה עמוד במפה"}`; }).join("; ")}. ` +
+                    "עמוד השירות לא מתחרה על המילים האלה: אל תכניס אותן לכותרת (title) או ל-H1 שלו, וב-actions היעד שלהן הוא העמוד הייעודי (עמוד בן קיים או new) ולעולם לא עמוד השירות. למילה שעוד אין לה עמוד במפה — קבע עמוד קיים שמתאים לכוונה, או עמוד חדש שמרכז את כל המילים מאותה כוונה. " +
+                    "ההנחיה להוסיף בעמוד השירות פסקה וקישור נוצרת אוטומטית כהמלצה נפרדת — אל תכתוב אותה בעצמך. "
+                  : "") +
                 "שאר המילים שבקבוצות (שלא נקבעו לעמוד השירות): שייך אותן לפי כוונת המשתמש לעמוד המתאים ביותר — עמוד בן קיים, מאמר או עמוד חדש — ולא לעמוד השירות עצמו, אלא אם ברור שזו בדיוק כוונת השירות.\n"
               : "\nעמוד האב הזה הוא עמוד שירות ראשי (עמוד כסף). חובה לכלול המלצה אחת לפחות שמחזקת את עמוד השירות עצמו: אילו מילים מרכזים בו, מה חסר בתוכן שלו מול כוונת מי שמחפש את השירות (לפי הטקסט המלא שלמעלה), ואילו מאמרים צריכים לקשר אליו ובאיזה טקסט קישור. " +
                 "אם מאמר או עמוד הבית מדורגים היום טוב ממנו על מילת השירות — לא מעבירים את המילה אליהם: מחזקים את עמוד השירות וממקדים את המאמר בכוונת המידע. אם אין לעמוד קבוצת מילים — כתוב המלצה מסוג site_strategy עם העמוד ב-pages.\n"
@@ -757,10 +870,23 @@ Deno.serve(async (req) => {
           // Confirmed service keywords: whatever the model answered, such a keyword goes to its service page.
           .map((r: any) => {
             if (!svcConfirmed) return r;
-            const fixed = r.actions.map((a: any) => { const home = assigned.get(a.keyword); return home ? { keyword: a.keyword, page_url: home, intent: "strengthen" } : a; });
+            // "אזכור וקישור": such a keyword is never targeted at its service page — it goes to the page that owns it.
+            const dropped: string[] = [];
+            const fixed = r.actions.map((a: any) => {
+              const home = assigned.get(a.keyword);
+              if (home) return { keyword: a.keyword, page_url: home, intent: "strengthen" };
+              const mh = mentions.get(a.keyword);
+              if (mh && a.page_url && norm(a.page_url) === norm(mh)) {
+                const o = mentionOwner(a.keyword, mh);
+                if (o) return { keyword: a.keyword, page_url: o.url, intent: o.url ? "strengthen" : "new_page" };
+                if (r.new_page_title) return { keyword: a.keyword, page_url: null, intent: "new_page" };
+                dropped.push(a.keyword); return null;
+              }
+              return a;
+            }).filter(Boolean);
             const extra = r.keywords.filter((k: string) => assigned.has(k) && !fixed.some((a: any) => a.keyword === k)).map((k: string) => ({ keyword: k, page_url: assigned.get(k)!, intent: "strengthen" }));
             const actions = [...fixed, ...extra];
-            return { ...r, actions, pages: [...new Set([...r.pages, ...actions.map((a: any) => a.page_url).filter(Boolean)])] };
+            return { ...r, actions, keywords: r.keywords.filter((k: string) => !dropped.includes(k)), pages: [...new Set([...r.pages, ...actions.map((a: any) => a.page_url).filter(Boolean)])] };
           })
           // Guard (only before the team chose service keywords): a keyword that lives on a service page is never moved onto a non-service page.
           .map((r: any) => {
@@ -801,6 +927,58 @@ Deno.serve(async (req) => {
               },
               extra_steps: "", new_page_title: "", priority: "high", keywords: missing, pages: [home],
               actions: missing.map((k) => ({ keyword: k, page_url: home, intent: "strengthen" })),
+            });
+          }
+        }
+        // "אזכור וקישור": one extra recommendation per owner page — the paragraph + link to add on the service page.
+        // Built from the team's choice and the site map (not by the model), so it always matches both.
+        if (svcConfirmed && hub && hub.page_url && isService(hub.page_url) && (part == null || part === 0)) {
+          const home = hub.page_url as string;
+          const groups = new Map<string, { url: string | null; title: string; unknown: boolean; kws: string[] }>();
+          for (const k of mentionsOf(home)) {
+            let o: { url: string | null; title: string } | null = null;
+            for (const r of recs as any[]) {
+              const a = (r.actions || []).find((x: any) => x.keyword === k);
+              if (a && !(a.page_url && norm(a.page_url) === norm(home))) { o = { url: a.page_url || null, title: a.page_url ? "" : String(r.new_page_title || "עמוד חדש") }; break; }
+            }
+            o = o || mentionOwner(k, home);
+            const gk = !o ? "?" : o.url ? norm(o.url) : `new:${o.title}`;
+            const g = groups.get(gk) || { url: o?.url ?? null, title: o?.title || "", unknown: !o, kws: [] };
+            g.kws.push(k); groups.set(gk, g);
+          }
+          let n = 0;
+          for (const g of groups.values()) {
+            const ownerLabel = g.unknown ? "העמוד הייעודי של המילים האלה (עוד לא נקבע במפת האתר)" : g.url ? `העמוד ${decodePath(g.url)}` : `העמוד החדש "${g.title}"`;
+            const shown = g.kws.slice(0, 6).map((k) => `«${k}»`).join(", ") + (g.kws.length > 6 ? ` ועוד ${g.kws.length - 6}` : "");
+            const facts = g.kws.slice(0, 12).map((k) => {
+              const a = byKw.get(k)!; const top = a.pages[0]; const own = a.pages.find((r) => norm(r.page) === norm(home));
+              const where = !top ? "אף עמוד באתר עוד לא מדורג עליה"
+                : own && top === own ? `היום מדורג עליה עמוד השירות עצמו, במיקום ממוצע ${own.position}`
+                : `היום מדורג עליה ${decodePath(top.page)} במיקום ממוצע ${top.position}${own ? `, ועמוד השירות במיקום ${own.position}` : ""}`;
+              return `«${k}»: ${a.impressions} חשיפות. ${where}.`;
+            });
+            const first = g.unknown ? "קודם קובעים איזה עמוד מתחרה על המילים האלה (עמוד קיים שמתאים לכוונה או עמוד חדש), ומעלים אותו."
+              : g.url ? `לוודא ש-${decodePath(g.url)} עונה היטב על המילים האלה (כותרת, כותרות משנה ותוכן), ולחזק אותו אם צריך.`
+              : `קודם כותבים ומעלים את העמוד החדש "${g.title}". את הקישור מוסיפים רק אחרי שהוא באוויר.`;
+            recs.push({
+              key: `${hubId}-${stamp}-m${n++}`, type: "site_strategy", hub: hub.name, bridge: true,
+              title: `בעמוד השירות "${hub.name}": פסקה וקישור אל ${g.unknown ? "עמוד ייעודי" : g.url ? decodePath(g.url) : `העמוד החדש "${g.title}"`}`,
+              explanation: `להוסיף בעמוד ${decodePath(home)} פסקה קצרה (או להרחיב פסקה קיימת) שמזכירה את ${shown}, ולקשר ממנה אל ${ownerLabel}. עמוד השירות לא מתחרה על המילים האלה: הן לא נכנסות לכותרת העמוד ולא ל-H1, רק לכותרת משנה או לגוף הטקסט.`,
+              considerations: {
+                facts,
+                intent: "מי שמחפש את המילים האלה רוצה מידע, דוגמה או כלי, ולא להזמין שירות. לכן עמוד ייעודי עונה עליהן, ועמוד השירות רק מפנה אליו את מי שרוצה להעמיק.",
+                options: [],
+                risks: "אם עמוד השירות מדורג היום על אחת המילים, המיקום שלו עליה עשוי לרדת עד שהעמוד הייעודי יתפוס את מקומו. לכן לא מוחקים תוכן קיים מעמוד השירות, ומוסיפים את הקישור רק כשהעמוד הייעודי באוויר.",
+                why: "זו ההחלטה שקבעתם (\"אזכור וקישור\"): קישור אחד, טבעי, שעוזר לגולש להבין את הנושא ומחזק את האמון בעסק, בלי לטשטש את המיקוד של עמוד השירות.",
+              },
+              extra_steps: [
+                `1. ${first}`,
+                "2. בעמוד השירות: פסקה של 2–4 משפטים במקום שבו הנושא עולה באופן טבעי (לא בתחתית העמוד ולא ברשימת קישורים). הקישור יוצא מתוך המשפט, והמילה עצמה היא טקסט הקישור.",
+                "3. מהעמוד הייעודי: קישור חזרה לעמוד השירות, עם שם השירות כטקסט הקישור והנעה לפעולה.",
+                "4. לא מוסיפים מעמוד השירות קישורים נוספים לאותו נושא.",
+              ].join("\n"),
+              new_page_title: !g.unknown && !g.url ? g.title : "", priority: "medium", keywords: [], mention_keywords: g.kws,
+              pages: [home, ...(g.url ? [g.url] : [])], actions: [],
             });
           }
         }
