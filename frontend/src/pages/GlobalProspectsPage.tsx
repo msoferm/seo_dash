@@ -24,6 +24,8 @@ const STATUS_FILTERS: { key: StatusFilter; label: string }[] = [
 /** "חדשים" = everything not yet closed. */
 const bucket = (s: ProspectStatus): Exclude<StatusFilter, "all"> => (s === "done" ? "done" : s === "rejected" ? "rejected" : "new");
 const STALE_MS = 4 * 60000;
+/** Fewer discussions than this in the last scan = "הודעות מעטות" (0 = "אין הודעות"). */
+const FEW_THREADS = 10;
 const fmtDate = (d: string) => new Date(d).toLocaleDateString("he-IL", { day: "2-digit", month: "2-digit", year: "numeric" }).replace(/\//g, ".");
 const errMsg = (e: unknown) => (e as any)?.message || "שגיאה";
 const validUrl = (u: string) => /^https?:\/\/\S+\.\S+/i.test(u.trim());
@@ -126,7 +128,16 @@ function FolderCard({ folder, subs, total, fresh, scanning, onChanged }: {
                         title={!folder.active ? "התיקייה כבויה — תת-הפורום לא ייסרק עד שתדליק אותה (הבחירה שלו נשמרת)" : s.active ? "ייכלל בסריקה" : "לא ייכלל בסריקה"}
                         onClick={() => saveSub.mutate({ id: s.id, b: { active: !s.active } })} />
                       <div className={`flex-1 min-w-0 ${folder.active ? "" : "opacity-60"}`}>
-                        <a href={s.url} target="_blank" rel="noreferrer" className="text-sm text-slate-800 hover:text-brand-600 hover:underline truncate block">{s.name}</a>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <a href={s.url} target="_blank" rel="noreferrer" className="text-sm text-slate-800 hover:text-brand-600 hover:underline truncate">{s.name}</a>
+                          {/* After a scan: a sub-forum where nothing (or almost nothing) was found to read */}
+                          {s.last_scanned_at && s.last_scan_threads != null && s.last_scan_threads < FEW_THREADS && (
+                            <span className={`badge shrink-0 ${s.last_scan_threads === 0 ? "bg-rose-100 text-rose-700" : "bg-amber-100 text-amber-800"}`}
+                              title={s.last_scan_threads === 0 ? "בסריקה האחרונה לא נמצאו בו דיונים" : `בסריקה האחרונה נמצאו בו רק ${s.last_scan_threads} דיונים`}>
+                              {s.last_scan_threads === 0 ? "אין הודעות" : "הודעות מעטות"}
+                            </span>
+                          )}
+                        </div>
                         {s.last_scan_note && <div className={`text-[11px] truncate ${(s.last_scan_found || 0) > 0 ? "text-emerald-700" : "text-slate-400"}`} title={s.last_scan_note}>{s.last_scanned_at ? `${fmtDate(s.last_scanned_at)} · ` : ""}{s.last_scan_note}</div>}
                       </div>
                       <button className="text-slate-400 hover:text-brand-600 p-1 shrink-0" title="ערוך שם וכתובת" onClick={() => setEditSub(s.id)}><Pencil size={13} /></button>
