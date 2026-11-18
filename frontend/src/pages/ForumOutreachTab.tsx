@@ -150,12 +150,14 @@ function SitesManager({ cid, groups }: { cid: number; groups: Group[] }) {
 }
 
 /* ---------------- Lead card ---------------- */
-function LeadCard({ lead, forumName, onStatus, onSave, onDelete }: {
+export function LeadCard({ lead, forumName, onStatus, onSave, onDelete, simple }: {
   lead: ForumLead;
   forumName?: string;
   onStatus: (id: number, s: ProspectStatus) => void;
   onSave: (id: number, body: { suggested_reply: string; target_url: string }) => void;
   onDelete: (id: number) => void;
+  /** The global screen: only "בוצע" / "דחה" (and back to new), no delete. */
+  simple?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -171,7 +173,7 @@ function LeadCard({ lead, forumName, onStatus, onSave, onDelete }: {
           <span className="badge bg-slate-100 text-slate-600">ניקוד {lead.score}</span>
           <span className="badge bg-slate-100 text-slate-500">{STATUS_LABEL[lead.status]}</span>
         </div>
-        <button className="text-slate-400 hover:text-rose-600 p-1 shrink-0" title="מחק" onClick={() => onDelete(lead.id)}><Trash2 size={16} /></button>
+        {!simple && <button className="text-slate-400 hover:text-rose-600 p-1 shrink-0" title="מחק" onClick={() => onDelete(lead.id)}><Trash2 size={16} /></button>}
       </div>
 
       <a href={lead.thread_url} target="_blank" rel="noreferrer" className="font-medium text-brand-600 hover:underline inline-flex items-center gap-1 break-all mt-2">
@@ -225,8 +227,9 @@ function LeadCard({ lead, forumName, onStatus, onSave, onDelete }: {
       <div className="flex flex-wrap items-center gap-2 mt-3">
         {lead.status !== "done" && <button className="btn-primary text-sm py-1.5" onClick={() => onStatus(lead.id, "done")}><Check size={15} /> בוצע</button>}
         {lead.status === "done" && <button className="btn-secondary text-sm py-1.5" onClick={() => onStatus(lead.id, "new")}><RefreshCw size={14} /> החזר לחדש</button>}
-        {lead.status !== "in_progress" && lead.status !== "done" && <button className="btn-secondary text-sm py-1.5" onClick={() => onStatus(lead.id, "in_progress")}>בטיפול</button>}
+        {!simple && lead.status !== "in_progress" && lead.status !== "done" && <button className="btn-secondary text-sm py-1.5" onClick={() => onStatus(lead.id, "in_progress")}>בטיפול</button>}
         {lead.status !== "rejected" && lead.status !== "done" && <button className="text-sm py-1.5 px-3 rounded-lg text-rose-600 hover:bg-rose-50" onClick={() => onStatus(lead.id, "rejected")}>דחה</button>}
+        {simple && lead.status === "rejected" && <button className="btn-secondary text-sm py-1.5" onClick={() => onStatus(lead.id, "new")}><RefreshCw size={14} /> החזר לחדשים</button>}
       </div>
     </div>
   );

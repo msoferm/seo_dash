@@ -696,6 +696,104 @@ export async function deleteForumLead(id: number): Promise<void> {
   if (error) throw error;
 }
 
+// ===== Global forum finder ("איתור קישורים גלובאלי"): one shared bank of forums scanned for all clients =====
+export interface ForumFolder { id: number; name: string; url: string; active: boolean; last_discovered_at: string | null; created_at: string }
+export interface ForumSub {
+  id: number; folder_id: number; name: string; url: string; active: boolean;
+  last_scanned_at: string | null; last_scan_threads: number | null; last_scan_found: number | null; last_scan_note: string | null;
+}
+export interface ForumScanNote { id: number; body: string; created_at: string }
+export interface ForumScanRun {
+  id: number; status: "running" | "done" | "stopped" | "error"; pages_per_sub: number; queue: number[]; current_sub_id: number | null;
+  total: number; done_count: number; found: number; note: string | null; started_at: string; heartbeat_at: string; finished_at: string | null;
+}
+export interface GlobalForumLead extends ForumLead {
+  folder_id: number | null; sub_id: number | null; folder_name: string | null; sub_name: string | null;
+  match_reason: string | null; done_at: string | null; report_link_id: number | null;
+}
+export interface ForumGlobalCount { client_id: number; folder_id: number | null; folder_name: string | null; status: ProspectStatus; n: number }
+
+export async function listForumFolders(): Promise<ForumFolder[]> {
+  const { data, error } = await supabase.from("forum_folders").select("*").order("id");
+  if (error) throw error;
+  return data || [];
+}
+export async function createForumFolder(name: string, url: string): Promise<ForumFolder> {
+  const { data, error } = await supabase.from("forum_folders").insert({ name, url }).select().single();
+  if (error) throw error;
+  return data;
+}
+export async function updateForumFolder(id: number, body: Partial<Pick<ForumFolder, "name" | "url" | "active">>): Promise<void> {
+  const { error } = await supabase.from("forum_folders").update(body).eq("id", id);
+  if (error) throw error;
+}
+/** Removes the folder (and its sub-forums) from future scans. Its opportunities and the links already logged stay. */
+export async function deleteForumFolder(id: number): Promise<void> {
+  const { error } = await supabase.from("forum_folders").delete().eq("id", id);
+  if (error) throw error;
+}
+export async function listForumSubs(): Promise<ForumSub[]> {
+  const { data, error } = await supabase.from("forum_subs").select("*").order("id").limit(5000);
+  if (error) throw error;
+  return data || [];
+}
+export async function createForumSub(folderId: number, name: string, url: string): Promise<void> {
+  const { error } = await supabase.from("forum_subs").insert({ folder_id: folderId, name, url });
+  if (error) throw error;
+}
+export async function updateForumSub(id: number, body: Partial<Pick<ForumSub, "name" | "url" | "active">>): Promise<void> {
+  const { error } = await supabase.from("forum_subs").update(body).eq("id", id);
+  if (error) throw error;
+}
+export async function deleteForumSub(id: number): Promise<void> {
+  const { error } = await supabase.from("forum_subs").delete().eq("id", id);
+  if (error) throw error;
+}
+export async function discoverForumFolder(folderId: number): Promise<{ found: number; added: number; note?: string }> {
+  return await invokeFn("forum-global", { action: "discover", folder_id: folderId });
+}
+export async function startGlobalForumScan(pages: number): Promise<{ started: boolean; run_id: number; total: number; pages: number }> {
+  return await invokeFn("forum-global", { action: "scan", pages });
+}
+export async function resumeGlobalForumScan(): Promise<void> { await invokeFn("forum-global", { action: "resume" }); }
+export async function stopGlobalForumScan(): Promise<void> { await invokeFn("forum-global", { action: "stop" }); }
+export async function latestForumScanRuns(): Promise<ForumScanRun[]> {
+  const { data, error } = await supabase.from("forum_scan_runs").select("*").order("id", { ascending: false }).limit(5);
+  if (error) throw error;
+  return data || [];
+}
+export async function listForumScanNotes(): Promise<ForumScanNote[]> {
+  const { data, error } = await supabase.from("forum_scan_notes").select("*").order("created_at", { ascending: false });
+  if (error) throw error;
+  return data || [];
+}
+export async function addForumScanNote(body: string): Promise<void> {
+  const { error } = await supabase.from("forum_scan_notes").insert({ body });
+  if (error) throw error;
+}
+export async function deleteForumScanNote(id: number): Promise<void> {
+  const { error } = await supabase.from("forum_scan_notes").delete().eq("id", id);
+  if (error) throw error;
+}
+export async function forumGlobalCounts(): Promise<ForumGlobalCount[]> {
+  const { data, error } = await supabase.rpc("forum_global_counts");
+  if (error) throw error;
+  return ((data || []) as any[]).map((r) => ({ ...r, n: Number(r.n) }));
+}
+/** A client's opportunities from the shared forums (all folders, including ones that were deleted since). */
+export async function listGlobalForumLeads(clientId: number): Promise<GlobalForumLead[]> {
+  const { data, error } = await supabase.from("forum_leads").select("*")
+    .eq("client_id", clientId).not("folder_name", "is", null)
+    .order("score", { ascending: false }).order("created_at", { ascending: false }).limit(2000);
+  if (error) throw error;
+  return data || [];
+}
+/** "בוצע": closes the opportunity and logs the link (type "פורום") in the client's manual links, in one transaction. */
+export async function markGlobalForumLeadDone(id: number): Promise<void> {
+  const { error } = await supabase.rpc("forum_lead_mark_done", { p_id: id });
+  if (error) throw error;
+}
+
 /** Per-client guidance the forum agent always respects. */
 export async function updateClientForumPrefs(clientId: number, prefs: string): Promise<void> {
   const { error } = await supabase.from("clients").update({ forum_prefs: prefs }).eq("id", clientId);
