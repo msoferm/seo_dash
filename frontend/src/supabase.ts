@@ -39,6 +39,34 @@ export async function invokeFn<T = any>(name: string, body: any = {}): Promise<T
   return data as T;
 }
 
+/**
+ * For functions that answer with a kept-alive response (keepAliveJson on the server — long article writing):
+ * spaces arrive while the job runs, then the JSON. A failure arrives as { __error }, and a response that ends
+ * with no JSON means the server stopped the job at its time limit.
+ */
+export async function invokeLongFn<T = any>(name: string, body: any = {}): Promise<T> {
+  const session = (await supabase.auth.getSession()).data.session;
+  if (!session) throw new Error("לא מאומת");
+  let r: Response;
+  let text = "";
+  try {
+    r = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/${name}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${session.access_token}`, apikey: import.meta.env.VITE_SUPABASE_ANON_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    text = (await r.text()).trim();
+  } catch (_e) {
+    throw new Error("החיבור לשרת נקטע באמצע הכתיבה. רענן את הדף ובדוק אם המאמר נכתב לפני שתנסה שוב.");
+  }
+  let data: any = null;
+  try { data = text ? JSON.parse(text) : null; } catch { /* handled below */ }
+  if (data && typeof data === "object" && (data.__error || (!r.ok && (data.error || data.message)))) throw new Error(data.__error || data.error || data.message);
+  if (!r.ok) throw new Error(text || `HTTP ${r.status}`);
+  if (data == null) throw new Error("הכתיבה ארכה יותר מהזמן שהשרת מאפשר ונקטעה, ושום דבר לא פורסם. בחר כמות מילים קטנה יותר ונסה שוב.");
+  return data as T;
+}
+
 /** Invoke a function with FormData (for file upload). */
 export async function invokeFnFormData(name: string, formData: FormData, query: Record<string, string> = {}): Promise<any> {
   const session = (await supabase.auth.getSession()).data.session;

@@ -53,6 +53,57 @@ export async function callClaude(req: MessagesRequest): Promise<MessagesResponse
   return await res.json();
 }
 
+/**
+ * Same as callClaude, but streamed from Anthropic and bounded in time: a long article is read as it is written,
+ * and if it isn't finished by `deadlineMs` the call is stopped with a clear error (instead of the platform
+ * killing the function without a message).
+ */
+export async function callClaudeLong(req: MessagesRequest, deadlineMs: number): Promise<MessagesResponse> {
+  const apiKey = Deno.env.get("ANTHROPIC_API_KEY");
+  if (!apiKey) throw new Error("ANTHROPIC_API_KEY לא הוגדר ב-Supabase secrets");
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), Math.max(1000, deadlineMs));
+  const out: MessagesResponse = { id: "", content: [], stop_reason: "", usage: { input_tokens: 0, output_tokens: 0 } };
+  let text = "";
+  try {
+    const res = await fetch(API_URL, {
+      method: "POST",
+      headers: { "x-api-key": apiKey, "anthropic-version": VERSION, "content-type": "application/json" },
+      body: JSON.stringify({ ...req, stream: true }),
+      signal: ctl.signal,
+    });
+    if (!res.ok || !res.body) throw new Error(`Anthropic API ${res.status}: ${await res.text()}`);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;
+        let ev: any;
+        try { ev = JSON.parse(line.slice(5).trim()); } catch { continue; }
+        if (ev.type === "message_start") { out.id = ev.message?.id || ""; out.usage.input_tokens = ev.message?.usage?.input_tokens || 0; }
+        else if (ev.type === "content_block_delta" && ev.delta?.type === "text_delta") text += ev.delta.text || "";
+        else if (ev.type === "message_delta") { if (ev.delta?.stop_reason) out.stop_reason = ev.delta.stop_reason; if (ev.usage?.output_tokens) out.usage.output_tokens = ev.usage.output_tokens; }
+        else if (ev.type === "error") throw new Error(`Anthropic API: ${ev.error?.message || JSON.stringify(ev.error || ev)}`);
+      }
+    }
+  } catch (e) {
+    if (ctl.signal.aborted) throw new Error("הכתיבה ארכה יותר מהזמן שהשרת מאפשר ונעצרה באמצע, ולכן שום דבר לא פורסם. בחר כמות מילים קטנה יותר ונסה שוב.");
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!out.stop_reason) throw new Error("התשובה מה-AI נקטעה באמצע. נסה שוב.");
+  out.content = [{ type: "text", text }];
+  return out;
+}
+
 export const DEFAULT_MODEL = Deno.env.get("CLAUDE_MODEL") || "claude-sonnet-4-6";
 
 /** Web search + web fetch server tools (Claude runs them on Anthropic's side).

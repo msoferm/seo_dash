@@ -1,4 +1,4 @@
-import { supabase, invokeFn, invokeFnFormData } from "./supabase";
+import { supabase, invokeFn, invokeLongFn, invokeFnFormData } from "./supabase";
 import type { NavEntry } from "./navItems";
 
 export interface Client {
@@ -1202,7 +1202,7 @@ export async function proposeBlog(clientId: number): Promise<{ keyword: string; 
 
 /** Semi-auto step 2: approve a proposal → write & publish it. */
 export async function approveBlogProposal(proposalId: number, modification?: string, internalLinks?: InternalLink[]): Promise<{ title: string; url: string; status: string; keyword: string }> {
-  return await invokeFn("blog-approve", { proposal_id: proposalId, modification: modification || undefined, internal_links: internalLinks && internalLinks.length ? internalLinks : undefined });
+  return await invokeLongFn("blog-approve", { proposal_id: proposalId, modification: modification || undefined, internal_links: internalLinks && internalLinks.length ? internalLinks : undefined });
 }
 
 export async function rejectBlogProposal(id: number): Promise<void> {
@@ -1227,14 +1227,14 @@ export async function disconnectWordpress(clientId: number): Promise<void> {
 }
 
 export async function publishBlogNow(clientId: number): Promise<{ title: string; url: string; status: string; keyword: string }> {
-  return await invokeFn("blog-publish", { client_id: clientId });
+  return await invokeLongFn("blog-publish", { client_id: clientId });
 }
 
 /** Generate a SAMPLE article draft (no publishing). Returns the title + a preview. */
 export interface InternalLink { url: string; anchor?: string }
 
 export async function sampleBlog(clientId: number, keyword?: string, sources?: string[], modification?: string, internalLinks?: InternalLink[], proposalId?: number): Promise<{ title: string; keyword: string; preview?: string; body?: string; excerpt?: string; image?: boolean }> {
-  return await invokeFn("blog-publish", { client_id: clientId, dry_run: true, keyword: keyword || undefined, sources: sources && sources.length ? sources : undefined, modification: modification || undefined, internal_links: internalLinks && internalLinks.length ? internalLinks : undefined, proposal_id: proposalId || undefined });
+  return await invokeLongFn("blog-publish", { client_id: clientId, dry_run: true, keyword: keyword || undefined, sources: sources && sources.length ? sources : undefined, modification: modification || undefined, internal_links: internalLinks && internalLinks.length ? internalLinks : undefined, proposal_id: proposalId || undefined });
 }
 
 /** #1a: publish an article the team edited manually (exact title/body), without regenerating. */

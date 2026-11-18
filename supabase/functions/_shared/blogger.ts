@@ -6,7 +6,7 @@
  * Topic is chosen from GSC opportunities + ZEFO rank data; articles follow the per-client
  * blog_instructions; published to WordPress with a featured image + SEO title/meta.
  */
-import { callClaude, DEFAULT_MODEL, textOf } from "./anthropic.ts";
+import { callClaude, callClaudeLong, DEFAULT_MODEL, textOf } from "./anthropic.ts";
 
 function ymd(d: Date): string { return d.toISOString().slice(0, 10); }
 function normalizeSite(u: string): string {
@@ -136,6 +136,7 @@ export function guideText(g: any): string {
 }
 
 export async function writeAndPublish(sb: any, clientId: number, keyword: string, opts: { proposalId?: number; dryRun?: boolean; modification?: string; sources?: string[]; internalLinks?: InternalLink[]; brief?: any; words?: number; forceDraft?: boolean } = {}): Promise<PublishResult> {
+  const startedAt = Date.now();
   const { data: client } = await sb.from("clients").select("*").eq("id", clientId).maybeSingle();
   if (!client) throw new Error("לקוח לא נמצא");
   const { data: cw } = await sb.from("client_wordpress").select("*").eq("client_id", clientId).maybeSingle();
@@ -189,7 +190,7 @@ export async function writeAndPublish(sb: any, clientId: number, keyword: string
     if (currentPage.length < 200) throw new Error("לא הצלחתי לקרוא את התוכן הנוכחי של העמוד שמשכתבים, ולכן לא כתבתי (שכתוב בלי התוכן הקיים עלול לאבד מידע). הרץ סריקת דפי אתר ונסה שוב.");
   }
   const lengthRule = opts.words && opts.words > 0
-    ? `אורך: כ-${opts.words} מילים (פלוס-מינוס 10%) — זו דרישה מחייבת. `
+    ? `אורך: כ-${opts.words} מילים (פלוס-מינוס 10%) — זו דרישה מחייבת, והיא גוברת על היקף מדריך הכתיבה והתוכן הקיים: אם יש יותר חומר ממה שנכנס באורך הזה, בחר את החשוב ביותר וקצר, אל תחרוג. `
     : hasSources
     ? (opts.modification && opts.modification.trim()
         ? "אורך: מאמר מקיף אך תמציתי יחסית, 700-1000 מילים, תוך ניצול הרעיונות מהמקורות. "
@@ -237,7 +238,10 @@ export async function writeAndPublish(sb: any, clientId: number, keyword: string
     (internalLinks.length ? `\n=== קישורים פנימיים לשילוב (השתמש בכתובות המדויקות, ורק בהן) ===\n${internalLinksBlock}\n=== סוף הקישורים הפנימיים ===\n` : "") +
     `כתוב מאמר בלוג שיווקי-מקצועי.`;
 
-  const resp = await callClaude({ model: DEFAULT_MODEL, max_tokens: Math.min(14000, Math.max(hasSources ? 12000 : 8000, (opts.words || 0) * 5)), system, messages: [{ role: "user", content: userMsg }] });
+  // Streamed and bounded in time (WRITE_DEADLINE_S, default 300s — under the platform's hard limit), so a slow
+  // write ends with a clear message and never with a half article.
+  const deadlineMs = (Number(Deno.env.get("WRITE_DEADLINE_S")) || 300) * 1000 - (Date.now() - startedAt);
+  const resp = await callClaudeLong({ model: DEFAULT_MODEL, max_tokens: Math.min(14000, Math.max(hasSources ? 12000 : 8000, (opts.words || 0) * 5)), system, messages: [{ role: "user", content: userMsg }] }, deadlineMs);
   const text = textOf(resp);
   const title = (text.match(/TITLE:\s*(.+)/)?.[1] || "").trim();
   const excerpt = (text.match(/EXCERPT:\s*(.+)/)?.[1] || "").trim();
