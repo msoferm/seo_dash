@@ -41,6 +41,24 @@ export async function setServicePage(client: Client, url: string, on: boolean): 
   if (error) throw error;
 }
 
+/** Adds several service pages at once (pasted URLs). Returns how many were new. */
+export async function addServicePages(client: Client, urls: string[]): Promise<number> {
+  const kp = client.key_pages || {};
+  let include = [...(kp.include || [])];
+  let exclude = [...(kp.exclude || [])];
+  let added = 0;
+  for (const url of urls) {
+    const k = svcKey(url);
+    const was = servicePageKind(url, { include, exclude });
+    exclude = exclude.filter((u) => svcKey(u) !== k);
+    if (!SERVICE_PATH_RE.test(svcPath(url)) && !include.some((u) => svcKey(u) === k)) include.push(url);
+    if (!was) added++;
+  }
+  const { error } = await supabase.from("clients").update({ key_pages: { include, exclude } }).eq("id", client.id);
+  if (error) throw error;
+  return added;
+}
+
 export interface Keyword {
   id: number;
   client_id: number;
@@ -2086,11 +2104,34 @@ export interface StructureAnalysis {
   recs: StructureRec[]; date_from: string; date_to: string; created_at: string; stage: string | null;
   map: { clusters: StructureCluster[]; total: number; mapped: number; missing: number; scan_date: string | null } | null;
   hierarchy: { hubs: StructureHub[]; notes: string } | null;
+  /** Stage 2: which keywords compete on each main service page (recommended by the system, decided by the team). */
+  service_kws?: ServiceKws | null;
   debug?: { diag?: { part: string; error?: string; stop?: string; parsed?: number; sample?: string }[]; dropped?: number; done_units?: string[]; failed?: Record<string, string> } | null;
 }
-/** One stage of the combined analysis (map → hierarchy → recs per hub). */
-export async function runStructureStage(clientId: number, from: string, to: string, stage: "map" | "hierarchy" | "recs", hubId?: string, existing?: string[]): Promise<any> {
-  return await invokeFn("structure-chat", { client_id: clientId, from, to, action: "analyze", stage, hub_id: hubId, existing });
+export interface ServiceKwItem {
+  keyword: string; impressions: number;
+  /** Average position of THIS service page on the keyword (null = the page doesn't rank for it). */
+  position: number | null; page_impressions: number;
+  best_page: string | null; best_position: number | null;
+  /** The system's recommendation + why. The team's own choice lives in ServiceKws.assigned. */
+  keep: boolean; reason: string; source: "ranking" | "target" | "suggested" | "manual";
+}
+export interface ServiceKwPage { url: string; title: string; items: ServiceKwItem[]; error?: string }
+export interface ServiceKws { pages: ServiceKwPage[]; assigned: Record<string, string>; confirmed_at: string | null }
+/** One stage of the combined analysis (map → service keywords per service page → hierarchy → recs per hub). */
+export async function runStructureStage(clientId: number, from: string, to: string, stage: "map" | "service_kws" | "hierarchy" | "recs", hubId?: string, existing?: string[], page?: string): Promise<any> {
+  return await invokeFn("structure-chat", { client_id: clientId, from, to, action: "analyze", stage, hub_id: hubId, existing, page });
+}
+/** Saves the service-page keyword choices. `restart` also clears the site map and the open recommendations,
+ *  because they were built on the previous choices (approved decisions are kept — they live elsewhere). */
+export async function saveServiceKws(clientId: number, value: ServiceKws, restart = false): Promise<void> {
+  const { error } = await supabase.from("structure_ai_analysis")
+    .update(restart ? { service_kws: value, hierarchy: null, recs: [], debug: null } : { service_kws: value }).eq("client_id", clientId);
+  if (error) throw error;
+}
+/** "סרוק עמודי שירות ראשיים": reads just these pages from the live site now and stores their text. */
+export async function scanServicePages(clientId: number, urls: string[]): Promise<{ pages: { url: string; ok: boolean; words?: number; title?: string; issue?: string | null }[] }> {
+  return await invokeFn("site-scan", { client_id: clientId, urls });
 }
 export interface StructureDecision {
   id: number; client_id: number; rec_key: string | null; rec_type: StructureRecType | null; title: string; explanation: string | null;

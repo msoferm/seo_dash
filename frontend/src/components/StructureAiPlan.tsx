@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Sparkles, Loader2, Check, PencilLine, StickyNote, Eye, EyeOff, ExternalLink, CheckCircle2, Bot, Network, ListChecks, MessageCircle, FilePlus, ChevronDown, ChevronUp, PlayCircle, Link2, Star, X, Plus } from "lucide-react";
+import { Sparkles, Loader2, Check, PencilLine, StickyNote, Eye, EyeOff, ExternalLink, CheckCircle2, Bot, Network, ListChecks, MessageCircle, FilePlus, ChevronDown, ChevronUp, PlayCircle, Link2, Star, X, Plus, ScanSearch, ArrowLeft, Lightbulb } from "lucide-react";
 import * as api from "../api";
-import type { StructureAction, StructureDecision, StructureRec, StructureAnalysis, RecLink } from "../api";
+import type { StructureAction, StructureDecision, StructureRec, StructureAnalysis, RecLink, ServiceKws, ServiceKwPage, ServiceKwItem, Client } from "../api";
 import { LinksTable, MetaTable } from "./WritingGuideView";
 import { SELECTED_COLOR, REC_TYPE_LABEL } from "../lib/decisionColors";
 import { Md } from "./RichText";
@@ -52,7 +52,16 @@ function unitLabel(a: StructureAnalysis | null | undefined, u: string): string {
   const h = a?.hierarchy?.hubs.find((x) => x.id === id);
   return `${h?.name || id}${p != null ? ` (חלק ${Number(p) + 1})` : ""}`;
 }
-type Tab = "map" | "recs" | "chat";
+type Tab = "service" | "map" | "recs" | "chat";
+
+/** The business's main service pages: found by URL + the team's corrections (same rule as the analysis). */
+function serviceList(client: Client | null | undefined, pageOptions: { url: string; label: string }[]): { url: string; kind: "auto" | "manual" }[] {
+  if (!client) return [];
+  const urls = [...new Map([...pageOptions.map((p) => p.url), ...(client.key_pages?.include || [])].map((u) => [normU(u), u])).values()];
+  return urls.map((u) => ({ url: u, kind: api.servicePageKind(u, client.key_pages) })).filter((p): p is { url: string; kind: "auto" | "manual" } => !!p.kind);
+}
+/** Every recommendation / site-map block sits in one soft frame that also wraps whatever is opened inside it. */
+const FRAME = "rounded-2xl border-2 border-violet-200 bg-violet-50 p-5";
 
 /** Add a unit's recommendations to the list without repeating work: a keyword belongs to one recommendation
  *  only (the first that claimed it), and a keyword-less structure recommendation about the same pages isn't repeated. */
@@ -93,6 +102,10 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
   const [ask, setAsk] = useState<{ text: string; id: number } | null>(null);
   const [typeFilter, setTypeFilter] = useState<string | null>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: ["structure-analysis", cid] });
+  const { data: client } = useQuery({ queryKey: ["client", cid], queryFn: () => api.getClient(cid), enabled: !!cid });
+  const svc = analysis?.service_kws ?? null;
+  // Stage 2 is done by the system, and now the team has to choose the keywords of the service pages.
+  const awaitingService = !!analysis?.map && !analysis.hierarchy && !!svc && !svc.confirmed_at;
 
   const acceptedKeys = new Set(decisions.map((d) => d.rec_key));
   const { data: engineRecs } = useQuery({ queryKey: ["recs", cid], queryFn: () => api.listRecommendations(cid), enabled: !!cid });
@@ -117,7 +130,7 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
   }));
   const recs = allRecs.filter((r) => !acceptedKeys.has(r.key));
   const nextColor = decisions.length ? Math.max(...decisions.map((d) => d.color)) + 1 : 0;
-  const activeTab: Tab = tab ?? (recs.length ? "recs" : analysis?.hierarchy ? "map" : "chat");
+  const activeTab: Tab = tab ?? (awaitingService ? "service" : recs.length ? "recs" : analysis?.hierarchy ? "map" : "chat");
 
   // Run `fn` over items, 3 at a time.
   const pool = async <T,>(items: T[], fn: (t: T) => Promise<void>) => {
@@ -129,7 +142,7 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
     const todo = list.filter((r) => !r.intent_analysis && r.keywords.length > 0);
     if (!todo.length) return list;
     const out = new Map<string, string>(); let done = 0;
-    const label = "שלב 4 מתוך 4: כותב כוונת משתמש מפורטת לכל המלצה";
+    const label = "שלב 5 מתוך 5: כותב כוונת משתמש מפורטת לכל המלצה";
     setProg({ label, done: 0, total: todo.length });
     await pool(todo, async (r) => {
       try { out.set(r.key, (await api.structureRecIntent(cid, r, kwLines(r.keywords))).intent_analysis); } catch { /* can be completed later */ }
@@ -140,13 +153,63 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
     return merged;
   };
 
-  /** The staged pipeline. `resume` continues from what is already saved. */
+  /** Stage 2: for every main service page, which keywords should compete on it (a recommendation; the team
+   *  decides). Pages that already have an answer are kept, so a retry only repeats what failed. */
+  const runServiceStage = async (prev: ServiceKws | null): Promise<ServiceKws> => {
+    const urls = serviceList(client, pageOptions).map((p) => p.url);
+    const at = (u: string) => urls.findIndex((x) => normU(x) === normU(u));
+    const pages: ServiceKwPage[] = (prev?.pages || []).filter((p) => !p.error && at(p.url) >= 0);
+    const todo = urls.filter((u) => !pages.some((p) => normU(p.url) === normU(u)));
+    const label = "שלב 2 מתוך 5: ממליץ אילו מילים כדאי לשייך לכל עמוד שירות ראשי";
+    let done = 0;
+    setProg({ label, done: 0, total: todo.length });
+    const fresh: ServiceKwPage[] = [];
+    await pool(todo, async (u) => {
+      try { fresh.push((await api.runStructureStage(cid, from, to, "service_kws", undefined, undefined, u)).page); }
+      catch (e) { fresh.push({ url: u, title: decodePath(u), items: [], error: (e as Error).message || "שגיאה לא ידועה" }); }
+      setProg({ label, done: ++done, total: todo.length });
+    });
+    const all = [...pages, ...fresh].sort((a, b) => at(a.url) - at(b.url));
+    // Starting point = the system's recommendation. A keyword recommended for two service pages goes to the one
+    // that ranks better on it. Choices the team already made are kept.
+    const assigned: Record<string, string> = {};
+    for (const [k, u] of Object.entries(prev?.assigned || {})) if (all.some((p) => normU(p.url) === normU(u))) assigned[k] = u;
+    const best = new Map<string, { url: string; pos: number }>();
+    for (const p of fresh) for (const it of p.items) {
+      if (!it.keep || it.keyword in assigned) continue;
+      const pos = it.position ?? 999; const cur = best.get(it.keyword);
+      if (!cur || pos < cur.pos) best.set(it.keyword, { url: p.url, pos });
+    }
+    for (const [k, b] of best) assigned[k] = b.url;
+    const value: ServiceKws = { pages: all, assigned, confirmed_at: null };
+    await api.saveServiceKws(cid, value);
+    return value;
+  };
+
+  /** The staged pipeline. `resume` continues from what is already saved. It stops after stage 2 and waits for the
+   *  team to choose the keywords of the service pages ("המשך להשלמת הסריקה" continues from there). */
   const runAll = async (resume: boolean) => {
     setErr(null); setTab("map");
     try {
-      const a: StructureAnalysis | null = resume ? analysis ?? null : null;
-      if (!a?.map) { setProg({ label: "שלב 1 מתוך 4: ממפה את כל מילות המפתח לקבוצות כוונה (כדקה)" }); await api.runStructureStage(cid, from, to, "map"); await refresh(); }
-      if (!a?.map || !a?.hierarchy) { setProg({ label: "שלב 2 מתוך 4: בונה מפת אתר היררכית: עמודי אב ועמודי בן (כדקה)" }); await api.runStructureStage(cid, from, to, "hierarchy"); await refresh(); }
+      if (!client) throw new Error("נתוני הלקוח עוד נטענים, נסה שוב בעוד רגע");
+      let a: StructureAnalysis | null = resume ? await api.getStructureAnalysis(cid) : null;
+      if (!a?.map) {
+        setProg({ label: "שלב 1 מתוך 5: ממפה את כל מילות המפתח לקבוצות כוונה (כדקה)" });
+        await api.runStructureStage(cid, from, to, "map"); await refresh();
+        a = await api.getStructureAnalysis(cid);
+      }
+      // An analysis made before this stage existed (it has a site map but no service keywords) continues as it was.
+      if (!a?.hierarchy && !a?.service_kws?.confirmed_at) {
+        if (!serviceList(client, pageOptions).length) {
+          await api.saveServiceKws(cid, { pages: [], assigned: {}, confirmed_at: new Date().toISOString() });
+        } else {
+          await runServiceStage(a?.service_kws ?? null);
+          await refresh();
+          setTab("service");
+          return;
+        }
+      }
+      if (!a?.hierarchy) { setProg({ label: "שלב 3 מתוך 5: בונה מפת אתר היררכית: עמודי אב ועמודי בן (כדקה)" }); await api.runStructureStage(cid, from, to, "hierarchy"); await refresh(); }
       const fresh = await api.getStructureAnalysis(cid);
       const units = unitIds(fresh);
       let recs: StructureRec[] = resume ? [...(fresh?.recs || [])] : [];
@@ -158,7 +221,7 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
       const todo = allTodo.filter((u) => u !== "SITE");
       const siteTodo = allTodo.includes("SITE");
       let done = 0; const failed: Record<string, string> = {};
-      const label = "שלב 3 מתוך 4: המלצות לכל עמוד אב (עמוד אב גדול מנותח בכמה חלקים)";
+      const label = "שלב 4 מתוך 5: המלצות לכל עמוד אב (עמוד אב גדול מנותח בכמה חלקים)";
       const total = todo.length + (siteTodo ? 1 : 0);
       setProg({ label, done: 0, total });
       await pool(todo, async (u) => {
@@ -187,6 +250,19 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
     } finally { setProg(null); refresh(); }
   };
 
+  /** "המשך להשלמת הסריקה": the team's choice becomes binding, then site map → recommendations → user intent.
+   *  If a site map already exists it was built on the previous choice, so it and the open recommendations are rebuilt. */
+  const continueFromService = async (value: ServiceKws) => {
+    const restart = !!analysis?.hierarchy;
+    if (restart && !confirm("לבנות מחדש את מפת האתר ואת ההמלצות הפתוחות לפי הבחירה החדשה? החלטות שכבר אושרו נשמרות.")) return;
+    setErr(null);
+    try {
+      await api.saveServiceKws(cid, { ...value, confirmed_at: new Date().toISOString() }, restart);
+      await refresh();
+    } catch (e) { setErr(`לא הצלחתי לשמור את הבחירה: ${(e as Error).message}`); return; }
+    await runAll(true);
+  };
+
   const hubsCount = analysis?.hierarchy?.hubs?.length || 0;
   const recsUnits = new Set([...allRecs.map((r) => r.key.split("-")[0]), ...(analysis?.debug?.done_units || [])]);
   const isDone = (u: string) => recsUnits.has(u) || (u.includes(".") && recsUnits.has(u.split(".")[0]));
@@ -207,7 +283,7 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
         </button>
         <div className="flex items-center gap-2 flex-wrap">
           {analysis?.created_at && <span className="text-xs text-slate-400">ניתוח אחרון: {new Date(analysis.created_at).toLocaleString("he-IL", { dateStyle: "short", timeStyle: "short" })}</span>}
-          {incomplete && !prog && <button className="btn-secondary text-sm" onClick={() => runAll(true)}><PlayCircle size={15} /> המשך את הניתוח</button>}
+          {incomplete && !prog && <button className="btn-secondary text-sm" onClick={() => (awaitingService ? setTab("service") : runAll(true))}><PlayCircle size={15} /> המשך את הניתוח</button>}
           <button className="btn-primary text-sm" disabled={!!prog} onClick={() => { if (!analysis || confirm("להריץ ניתוח כולל חדש? ההמלצות הפתוחות הנוכחיות יוחלפו (החלטות שאושרו נשמרות).")) runAll(false); }}>
             {prog ? <Loader2 size={15} className="animate-spin" /> : <Sparkles size={15} />} {analysis?.map ? "נתח מחדש" : "ניתוח AI כולל"}
           </button>
@@ -216,7 +292,7 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
       {open && (
         <>
           <div className="mt-1"><SiteScanNote cid={cid} /></div>
-          <ServicePagesBox cid={cid} pageOptions={pageOptions} analysed={!!analysis?.hierarchy} />
+          <ServicePagesBox cid={cid} pageOptions={pageOptions} analysed={!!analysis?.map} busy={!!prog} />
           {prog && (
             <div className="mt-3 text-sm text-slate-600 bg-brand-50 border border-brand-100 rounded-lg px-3 py-2 flex items-center gap-2 flex-wrap">
               <Loader2 size={14} className="animate-spin shrink-0" /> {prog.label}{prog.total ? ` · ${prog.done}/${prog.total}` : ""}
@@ -224,6 +300,13 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
             </div>
           )}
           {err && <div className="mt-3 text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">{err}</div>}
+          {!err && !prog && awaitingService && (
+            <div className="mt-3 text-sm text-violet-900 bg-violet-50 border border-violet-200 rounded-lg px-3 py-2 flex items-center gap-2 flex-wrap">
+              <Lightbulb size={15} className="shrink-0" />
+              <span>הניתוח מחכה לך: קבע אילו מילות מפתח יתחרו על עמודי השירות הראשיים, ואז לחץ "המשך להשלמת הסריקה".</span>
+              {activeTab !== "service" && <button className="btn-secondary text-xs py-1 px-2 mr-auto" onClick={() => setTab("service")}>לבחירת המילים</button>}
+            </div>
+          )}
           {!err && !prog && incomplete && analysis?.hierarchy && (
             <div className="mt-3 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
               הניתוח לא הושלם. חסרים: {unitIds(analysis).filter((u) => !isDone(u)).map((u) => unitLabel(analysis, u)).join(" · ")}
@@ -241,12 +324,22 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
           )}
 
           <div className="flex gap-1 mt-3 border-b border-slate-100 pb-2 flex-wrap">
+            {svc && svc.pages.length > 0 && <TabBtn k="service" icon={<Star size={15} />} label={`מילות עמודי השירות (${Object.keys(svc.assigned || {}).length})`} />}
             <TabBtn k="map" icon={<Network size={15} />} label={`מפת האתר${hubsCount ? ` (${hubsCount} עמודי אב)` : ""}`} />
             <TabBtn k="recs" icon={<ListChecks size={15} />} label={`המלצות (${recs.length})`} />
             <TabBtn k="chat" icon={<MessageCircle size={15} />} label="שיחה" />
           </div>
 
           <div className="mt-3">
+            {/* Kept mounted so choices made after the confirmation aren't lost when switching tabs */}
+            {svc && svc.pages.length > 0 && (
+              <div className={activeTab === "service" ? "" : "hidden"}>
+              <ServiceKwPanel onSaved={refresh} key={`${analysis?.created_at}-${svc.pages.length}-${svc.confirmed_at}`} cid={cid} value={svc} busy={!!prog} rebuilt={!!analysis?.hierarchy}
+                allKeywords={(analysis?.map?.clusters || []).filter((c) => c.id !== "C_IRR").flatMap((c) => c.keywords)} kwStats={kwStats}
+                onRetry={async () => { setErr(null); try { await runServiceStage(svc); await refresh(); } catch (e) { setErr((e as Error).message); } finally { setProg(null); } }}
+                onContinue={continueFromService} />
+              </div>
+            )}
             {activeTab === "map" && <SiteMapView cid={cid} analysis={analysis ?? null} onSelect={onSelect} selection={selection} fix={fix} pageKws={pageKws} kwStats={kwStats} />}
             {activeTab === "recs" && (
               recs.length === 0 ? (
@@ -282,27 +375,49 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
 /** Stage 1+2 output: the hierarchical site map (parent → children) and every intent cluster. */
 /** The business's main service pages: found by their URL, corrected by the team. The analysis makes each one a
  *  parent page and aims the recommendations at strengthening it. */
-function ServicePagesBox({ cid, pageOptions, analysed }: { cid: number; pageOptions: { url: string; label: string }[]; analysed: boolean }) {
+/** Step 1, before the analysis: the business's main service pages. Found by their URL, corrected by the team
+ *  (pick from the list or paste URLs), and read from the live site with "סרוק עמודי שירות ראשיים". */
+function ServicePagesBox({ cid, pageOptions, analysed, busy }: { cid: number; pageOptions: { url: string; label: string }[]; analysed: boolean; busy: boolean }) {
   const qc = useQueryClient();
   const { data: client } = useQuery({ queryKey: ["client", cid], queryFn: () => api.getClient(cid), enabled: !!cid });
   const [adding, setAdding] = useState(false);
+  const [paste, setPaste] = useState("");
+  const [pasteErr, setPasteErr] = useState("");
   const [changed, setChanged] = useState(false);
+  const inv = () => qc.invalidateQueries({ queryKey: ["client", cid] });
   const set = useMutation({
     mutationFn: (v: { url: string; on: boolean }) => api.setServicePage(client!, v.url, v.on),
-    onSuccess: () => { setChanged(true); setAdding(false); return qc.invalidateQueries({ queryKey: ["client", cid] }); },
+    onSuccess: () => { setChanged(true); return inv(); },
+  });
+  const addMany = useMutation({
+    mutationFn: (urls: string[]) => api.addServicePages(client!, urls),
+    onSuccess: () => { setChanged(true); setPaste(""); setAdding(false); return inv(); },
+  });
+  const scan = useMutation({
+    mutationFn: (urls: string[]) => api.scanServicePages(cid, urls),
+    onSuccess: () => Promise.all(["site-scan", "crawl-status", "pages"].map((k) => qc.invalidateQueries({ queryKey: [k, cid] }))),
   });
   if (!client) return null;
-  const urls = [...new Map([...pageOptions.map((p) => p.url), ...(client.key_pages?.include || [])].map((u) => [normU(u), u])).values()];
-  const list = urls.map((u) => ({ url: u, kind: api.servicePageKind(u, client.key_pages) })).filter((p) => p.kind);
+  const list = serviceList(client, pageOptions);
   const rest = pageOptions.filter((p) => !api.servicePageKind(p.url, client.key_pages));
+  const host = (client.domain || "").replace(/^sc-domain:/, "").replace(/^https?:\/\//i, "").replace(/^www\./, "").split("/")[0].toLowerCase();
+  const addPasted = () => {
+    const urls = [...new Set(paste.split(/[\s,]+/).map((u) => u.trim()).filter(Boolean))];
+    const bad = urls.filter((u) => { try { const h = new URL(u).host.replace(/^www\./, "").toLowerCase(); return !!host && h !== host; } catch { return true; } });
+    if (!urls.length) return;
+    if (bad.length) { setPasteErr(`כתובות לא תקינות או שאינן באתר של הלקוח (${host}): ${bad.slice(0, 3).join(" , ")}`); return; }
+    setPasteErr("");
+    addMany.mutate(urls);
+  };
+  const failed = (scan.data?.pages || []).filter((p) => !p.ok);
   return (
-    <div className="mt-2 border border-amber-200 bg-amber-50/60 rounded-lg px-3 py-2 text-sm">
+    <div className="mt-2 border border-amber-200 bg-amber-50/60 rounded-lg px-3 py-2.5 text-sm">
       <div className="flex items-center gap-2 flex-wrap">
-        <b className="text-amber-900 inline-flex items-center gap-1"><Star size={14} /> עמודי השירות הראשיים של העסק ({list.length})</b>
-        <span className="text-xs text-slate-600">הניתוח הופך כל אחד מהם לעמוד אב ומכוון את ההמלצות לחזק אותו. זוהו אוטומטית לפי הכתובת, ואפשר לתקן.</span>
+        <b className="text-amber-900 inline-flex items-center gap-1"><Star size={14} /> שלב מקדים: עמודי השירות הראשיים של העסק ({list.length})</b>
+        <span className="text-xs text-slate-600">קבע את הרשימה לפני הניתוח. אחרי מיפוי המילים תבחר אילו מילים יתחרו על כל עמוד שירות, ורק אז ייבנו מפת האתר וההמלצות.</span>
       </div>
       <div className="flex flex-wrap gap-1.5 mt-2 items-center">
-        {list.length === 0 && <span className="text-xs text-rose-700">לא זוהו עמודי שירות. הוסף אותם ידנית כדי שהניתוח ייתן להם עדיפות.</span>}
+        {list.length === 0 && <span className="text-xs text-rose-700">לא זוהו עמודי שירות. הוסף אותם כדי שהניתוח יתייחס אליהם כעמודים הראשיים של העסק.</span>}
         {list.map((p) => (
           <span key={p.url} className="bg-white border border-amber-200 rounded-full pr-2.5 pl-1 py-0.5 text-xs inline-flex items-center gap-1">
             <a href={p.url} target="_blank" rel="noreferrer" className="text-sky-700 hover:underline">{decodePath(p.url)}</a>
@@ -310,17 +425,209 @@ function ServicePagesBox({ cid, pageOptions, analysed }: { cid: number; pageOpti
             <button className="text-slate-400 hover:text-rose-600" title="לא עמוד שירות" disabled={set.isPending} onClick={() => set.mutate({ url: p.url, on: false })}><X size={12} /></button>
           </span>
         ))}
-        {adding ? (
-          <select className="input text-xs py-1 max-w-xs" defaultValue="" onChange={(e) => e.target.value && set.mutate({ url: e.target.value, on: true })}>
-            <option value="">בחר עמוד…</option>
-            {rest.map((p) => <option key={p.url} value={p.url}>{p.label}</option>)}
-          </select>
+      </div>
+      <div className="flex flex-wrap gap-2 mt-2 items-center">
+        {!adding ? (
+          <button className="btn-secondary text-xs py-1 px-2" onClick={() => setAdding(true)}><Plus size={13} /> הוסף עמודי שירות</button>
         ) : (
-          <button className="text-xs text-amber-800 hover:underline inline-flex items-center gap-0.5" onClick={() => setAdding(true)}><Plus size={12} /> הוסף עמוד שירות</button>
+          <div className="w-full bg-white border border-amber-200 rounded-lg p-2 space-y-2">
+            <div className="flex flex-wrap gap-2 items-center">
+              <span className="text-xs text-slate-600">בחר מהעמודים שבמערכת:</span>
+              <select className="input text-xs py-1 max-w-sm" value="" onChange={(e) => e.target.value && set.mutate({ url: e.target.value, on: true })}>
+                <option value="">בחר עמוד…</option>
+                {rest.map((p) => <option key={p.url} value={p.url}>{p.label}</option>)}
+              </select>
+            </div>
+            <div>
+              <span className="text-xs text-slate-600">או הדבק כתובות URL של עמודי שירות (כתובת בכל שורה):</span>
+              <textarea className="input w-full text-xs mt-1" dir="ltr" rows={3} placeholder={`https://${host || "example.co.il"}/שירותים/שם-השירות/`} value={paste} onChange={(e) => setPaste(e.target.value)} />
+            </div>
+            <div className="flex gap-2 items-center flex-wrap">
+              <button className="btn-primary text-xs py-1 px-2" disabled={!paste.trim() || addMany.isPending} onClick={addPasted}>{addMany.isPending ? <Loader2 size={12} className="animate-spin" /> : <Plus size={12} />} הוסף את הכתובות</button>
+              <button className="btn-secondary text-xs py-1 px-2" onClick={() => { setAdding(false); setPasteErr(""); }}>סגור</button>
+              {pasteErr && <span className="text-xs text-rose-700">{pasteErr}</span>}
+            </div>
+          </div>
+        )}
+        <button className="btn-secondary text-xs py-1 px-2" disabled={scan.isPending || busy || list.length === 0} onClick={() => scan.mutate(list.map((p) => p.url))}
+          title="קורא עכשיו מהאתר את התוכן של עמודי השירות בלבד, כדי שהניתוח יתבסס על הטקסט העדכני שלהם. לא משנה דבר באתר.">
+          {scan.isPending ? <Loader2 size={13} className="animate-spin" /> : <ScanSearch size={13} />} {scan.isPending ? "סורק את עמודי השירות…" : "סרוק עמודי שירות ראשיים"}
+        </button>
+        {scan.isSuccess && (
+          <span className={`text-xs ${failed.length ? "text-amber-800" : "text-emerald-700"}`}>
+            נסרקו {scan.data.pages.length - failed.length} מתוך {scan.data.pages.length} עמודים{failed.length ? "" : " ✓"}
+          </span>
         )}
       </div>
-      {set.isError && <div className="text-xs text-rose-700 mt-1">{(set.error as Error).message}</div>}
-      {changed && analysed && <div className="text-xs text-amber-800 mt-1.5">הרשימה השתנתה. לחץ "נתח מחדש" כדי שמפת האתר וההמלצות יתעדכנו בהתאם.</div>}
+      {(set.isError || addMany.isError || scan.isError) && <div className="text-xs text-rose-700 mt-1">{((set.error || addMany.error || scan.error) as Error).message}</div>}
+      {failed.length > 0 && (
+        <ul className="text-xs text-amber-800 mt-1.5 space-y-0.5">
+          {failed.map((p) => <li key={p.url}>{decodePath(p.url)}: {p.issue}</li>)}
+        </ul>
+      )}
+      {changed && analysed && <div className="text-xs text-amber-800 mt-1.5">הרשימה השתנתה. לחץ "נתח מחדש" כדי שהניתוח יתעדכן בהתאם.</div>}
+    </div>
+  );
+}
+
+/** Stage 2 screen: per main service page, the keywords that may compete on it — the system's recommendation with
+ *  its reason, the numbers, and the team's choice ("שייך לעמוד שירות" / "לא לשייך"). Nothing is decided for the team:
+ *  the later stages follow only what is chosen here. */
+function ServiceKwPanel({ cid, value, allKeywords, kwStats, busy, rebuilt, onContinue, onRetry, onSaved }: {
+  cid: number; value: ServiceKws; allKeywords: string[]; kwStats: (k: string) => KwStat; busy: boolean;
+  /** A site map already exists, so continuing rebuilds it and the open recommendations. */
+  rebuilt: boolean;
+  onContinue: (v: ServiceKws) => Promise<void>; onRetry: () => Promise<void>; onSaved: () => void;
+}) {
+  const [pages, setPages] = useState<ServiceKwPage[]>(value.pages);
+  const [assigned, setAssigned] = useState<Record<string, string>>(value.assigned || {});
+  const [dirty, setDirty] = useState(false);
+  const [saveErr, setSaveErr] = useState("");
+  const [newKw, setNewKw] = useState<Record<string, string>>({});
+  const [going, setGoing] = useState(false);
+  const confirmed = !!value.confirmed_at;
+  // Before the choice was confirmed every change is saved at once; afterwards it is kept here until
+  // "המשך להשלמת הסריקה", because the saved choice is what the existing map and recommendations were built on.
+  const persist = (p: ServiceKwPage[], a: Record<string, string>) => {
+    setPages(p); setAssigned(a);
+    if (confirmed) { setDirty(true); return; }
+    api.saveServiceKws(cid, { pages: p, assigned: a, confirmed_at: null }).then(() => { setSaveErr(""); onSaved(); }, (e) => setSaveErr((e as Error).message || "השמירה נכשלה"));
+  };
+  const sameUrl = (a: string, b: string) => normU(a) === normU(b);
+  const setChoice = (kw: string, url: string, on: boolean) => {
+    const a = { ...assigned };
+    if (on) a[kw] = url; else if (a[kw] && sameUrl(a[kw], url)) delete a[kw];
+    persist(pages, a);
+  };
+  const addKeyword = (p: ServiceKwPage) => {
+    const typed = (newKw[p.url] || "").trim();
+    const kw = allKeywords.find((k) => k === typed) || allKeywords.find((k) => k.toLowerCase() === typed.toLowerCase());
+    if (!kw) { setSaveErr(`המילה "${typed}" לא נמצאת בנתוני מילות המפתח של הלקוח. בחר מילה מהרשימה שנפתחת בזמן ההקלדה.`); return; }
+    setSaveErr("");
+    const st = kwStats(kw);
+    const onThis = !!st.page && sameUrl(st.page, p.url);
+    const item: ServiceKwItem = {
+      keyword: kw, impressions: st.impressions, position: onThis ? st.position : null, page_impressions: 0,
+      best_page: st.page, best_position: st.position, keep: true, reason: "נוספה על ידך.", source: "manual",
+    };
+    const next = pages.map((x) => (x.url === p.url && !x.items.some((i) => i.keyword === kw) ? { ...x, items: [...x.items, item] } : x));
+    setNewKw((m) => ({ ...m, [p.url]: "" }));
+    persist(next, { ...assigned, [kw]: p.url });
+  };
+  const acceptAll = () => {
+    const best = new Map<string, { url: string; pos: number }>();
+    for (const p of pages) for (const it of p.items) {
+      if (!it.keep) continue;
+      const pos = it.position ?? 999; const cur = best.get(it.keyword);
+      if (!cur || pos < cur.pos) best.set(it.keyword, { url: p.url, pos });
+    }
+    persist(pages, Object.fromEntries([...best].map(([k, b]) => [k, b.url])));
+  };
+  const total = Object.keys(assigned).length;
+  const failedPages = pages.filter((p) => p.error);
+  const pageTitle = (u: string) => pages.find((p) => sameUrl(p.url, u))?.title || decodePath(u);
+
+  return (
+    <div className="space-y-5">
+      <div className="text-sm text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 leading-relaxed">
+        <b>מה מחליטים כאן:</b> אילו מילות מפתח יתחרו על כל עמוד שירות ראשי. לא כל מילה שעמוד שירות מדורג עליה צריכה להישאר בו: עמוד שירות חזק הוא עמוד ממוקד.
+        המערכת המליצה לכל מילה אם לשייך אותה, לפי כוונת המשתמש, המיקום של עמוד השירות מול עמודים אחרים והחשיפות, וכתבה למה. <b>ההחלטה שלך.</b>
+        {" "}מילה שתשייך תישאר בעמוד השירות, וההמלצות יחזקו אותו עליה. מילה שלא תשייך תשובץ בהמשך לפי כוונת המשתמש: למאמר, לעמוד אחר או לעמוד חדש.
+        {" "}<b>מיקום</b> = המיקום הממוצע של עמוד השירות עצמו בגוגל על המילה (1-10 = עמוד ראשון).
+      </div>
+      <div className="flex items-center gap-2 flex-wrap text-sm">
+        <span className="font-semibold text-slate-800">{total} מילים משויכות ל-{pages.filter((p) => p.items.some((i) => assigned[i.keyword] && sameUrl(assigned[i.keyword], p.url))).length} עמודי שירות</span>
+        <button className="btn-secondary text-xs py-1 px-2" onClick={acceptAll} disabled={busy}>חזור להמלצות המערכת בכל העמודים</button>
+        {saveErr && <span className="text-xs text-rose-700">{saveErr}</span>}
+      </div>
+      {failedPages.length > 0 && (
+        <div className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex items-center gap-2 flex-wrap">
+          <span>{failedPages.length} עמודי שירות לא נותחו: {failedPages.map((p) => `${decodePath(p.url)} (${(p.error || "").slice(0, 80)})`).join(" · ")}</span>
+          <button className="btn-secondary text-xs py-1 px-2 mr-auto" disabled={busy} onClick={() => onRetry()}>נסה שוב</button>
+        </div>
+      )}
+
+      {pages.filter((p) => !p.error).map((p) => {
+        const rows = [...p.items].sort((a, b) => b.impressions - a.impressions);
+        const mine = rows.filter((i) => assigned[i.keyword] && sameUrl(assigned[i.keyword], p.url));
+        const listId = `svc-kw-${p.url.length}-${rows.length}-${p.title.length}`;
+        return (
+          <div key={p.url} className={FRAME}>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="badge bg-amber-100 text-amber-800 inline-flex items-center gap-0.5"><Star size={11} /> עמוד שירות ראשי</span>
+              <span className="font-semibold text-slate-900">{p.title}</span>
+              <a href={p.url} target="_blank" rel="noreferrer" className="text-sky-700 hover:underline inline-flex items-center gap-0.5 text-sm"><ExternalLink size={11} />{decodePath(p.url)}</a>
+              <span className="text-sm text-violet-900 mr-auto"><b>{mine.length}</b> מילים משויכות · {mine.reduce((n, i) => n + i.impressions, 0).toLocaleString("he-IL")} חשיפות</span>
+            </div>
+            {rows.length === 0 ? (
+              <p className="text-sm text-slate-500 mt-3">העמוד לא מדורג היום על אף מילה, והמערכת לא מצאה מילים מתאימות. אפשר להוסיף מילים ידנית למטה.</p>
+            ) : (
+              <div className="overflow-x-auto mt-3">
+                <table className="w-full text-xs border border-slate-200 bg-white">
+                  <thead><tr className="bg-slate-50 text-right">
+                    <th className="px-2 py-1.5 font-medium">מילת מפתח</th>
+                    <th className="px-2 py-1.5 font-medium">חשיפות</th>
+                    <th className="px-2 py-1.5 font-medium" title="המיקום הממוצע של עמוד השירות עצמו על המילה">מיקום בעמוד השירות</th>
+                    <th className="px-2 py-1.5 font-medium">העמוד שמדורג עליה הכי טוב היום</th>
+                    <th className="px-2 py-1.5 font-medium">המלצת המערכת ולמה</th>
+                    <th className="px-2 py-1.5 font-medium">ההחלטה שלך</th>
+                  </tr></thead>
+                  <tbody>
+                    {rows.map((it) => {
+                      const home = assigned[it.keyword];
+                      const on = !!home && sameUrl(home, p.url);
+                      const elsewhere = home && !on ? home : null;
+                      const otherBest = it.best_page && !sameUrl(it.best_page, p.url);
+                      return (
+                        <tr key={it.keyword} className={`border-t border-slate-100 align-top ${on ? "bg-emerald-50/60" : ""}`}>
+                          <td className="px-2 py-1.5 font-medium">{it.keyword}{it.source === "suggested" && <span className="badge bg-violet-100 text-violet-800 mr-1" title="העמוד עוד לא מדורג עליה. המערכת הציעה אותה כמילת שירות של העמוד">הצעה חדשה</span>}{it.source === "manual" && <span className="badge bg-slate-100 text-slate-600 mr-1">נוספה ידנית</span>}</td>
+                          <td className="px-2 py-1.5 tabular-nums">{it.impressions.toLocaleString("he-IL")}</td>
+                          <td className={`px-2 py-1.5 tabular-nums ${it.position == null ? "text-slate-400" : it.position <= 10 ? "text-emerald-700 font-medium" : it.position <= 20 ? "text-amber-700" : "text-slate-600"}`}>{it.position != null ? it.position.toFixed(1) : "לא מדורג"}</td>
+                          <td className="px-2 py-1.5">
+                            {!it.best_page ? <span className="text-slate-400">אף עמוד</span>
+                              : otherBest ? <span><PageA url={it.best_page} />{it.best_position != null && <span className="text-slate-500"> · מיקום {it.best_position.toFixed(1)}</span>}</span>
+                              : <span className="text-emerald-700">עמוד השירות הזה</span>}
+                          </td>
+                          <td className="px-2 py-1.5 max-w-md">
+                            <span className={`badge ${it.keep ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-600"}`}>{it.keep ? "מומלץ לשייך" : "לא מומלץ לשייך"}</span>
+                            {it.reason && <div className="text-slate-600 mt-0.5 leading-relaxed">{it.reason}</div>}
+                          </td>
+                          <td className="px-2 py-1.5 whitespace-nowrap">
+                            <div className="inline-flex rounded-lg border border-slate-300 overflow-hidden">
+                              <button className={`px-2 py-1 ${on ? "bg-emerald-600 text-white font-medium" : "bg-white text-slate-600 hover:bg-emerald-50"}`} disabled={busy} onClick={() => setChoice(it.keyword, p.url, true)}>שייך לעמוד שירות</button>
+                              <button className={`px-2 py-1 border-r border-slate-300 ${!on ? "bg-slate-600 text-white font-medium" : "bg-white text-slate-600 hover:bg-slate-100"}`} disabled={busy} onClick={() => setChoice(it.keyword, p.url, false)}>לא לשייך</button>
+                            </div>
+                            {elsewhere && <div className="text-[11px] text-amber-700 mt-0.5 whitespace-normal">משויכת כרגע ל: {pageTitle(elsewhere)}</div>}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <div className="flex items-center gap-2 flex-wrap mt-3">
+              <span className="text-xs text-slate-600">מילה שחסרה ברשימה ואתה רוצה שהעמוד יתחרה עליה:</span>
+              <input className="input text-xs py-1 w-64" list={listId} placeholder="התחל להקליד מילת מפתח…" value={newKw[p.url] || ""}
+                onChange={(e) => setNewKw((m) => ({ ...m, [p.url]: e.target.value }))} onKeyDown={(e) => { if (e.key === "Enter" && (newKw[p.url] || "").trim()) addKeyword(p); }} />
+              <datalist id={listId}>{allKeywords.filter((k) => !p.items.some((i) => i.keyword === k)).slice(0, 800).map((k) => <option key={k} value={k} />)}</datalist>
+              <button className="btn-secondary text-xs py-1 px-2" disabled={busy || !(newKw[p.url] || "").trim()} onClick={() => addKeyword(p)}><Plus size={12} /> שייך לעמוד השירות</button>
+            </div>
+          </div>
+        );
+      })}
+
+      <div className="sticky bottom-3 bg-white border-2 border-brand-300 rounded-xl shadow-lg px-4 py-3 flex items-center gap-3 flex-wrap">
+        <div className="text-sm text-slate-700">
+          {confirmed && !dirty ? "הבחירה הזו כבר אושרה, והמפה וההמלצות נבנו לפיה. שינוי כאן ידרוש בנייה מחדש."
+            : `סיימת? המערכת תבנה את מפת האתר ואת כל ההמלצות: ${total} המילים שקבעת לעמודי השירות, וכל ההצעות לשאר העמודים.`}
+          {rebuilt && (dirty || !confirmed) && <span className="text-amber-700"> מפת האתר וההמלצות הפתוחות ייבנו מחדש (החלטות שכבר אושרו נשמרות).</span>}
+        </div>
+        <button className="btn-primary mr-auto" disabled={busy || going || (confirmed && !dirty) || failedPages.length === pages.length}
+          onClick={async () => { setGoing(true); try { await onContinue({ pages, assigned, confirmed_at: value.confirmed_at }); } finally { setGoing(false); } }}>
+          {busy || going ? <Loader2 size={16} className="animate-spin" /> : <ArrowLeft size={16} />} המשך להשלמת הסריקה
+        </button>
+      </div>
     </div>
   );
 }
@@ -347,7 +654,7 @@ function SiteMapView({ cid, analysis, onSelect, selection, fix, pageKws, kwStats
   ) : null;
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-5">
       <div className="text-xs text-slate-500">
         מיפוי מלא: <b>{analysis.map.mapped}</b> מתוך <b>{analysis.map.total}</b> מילות מפתח סווגו ל-{clusters.length} קבוצות כוונה
         {analysis.map.missing > 0 && <span className="text-amber-700"> · {analysis.map.missing} לא סווגו (בקבוצה "לא סווגו")</span>}
@@ -375,7 +682,7 @@ function SiteMapView({ cid, analysis, onSelect, selection, fix, pageKws, kwStats
       {!analysis.hierarchy ? <p className="text-sm text-slate-400">מפת האתר עוד לא נבנתה. לחץ "המשך את הניתוח".</p> : (
         <>
           {analysis.hierarchy.hubs.map((h) => (
-            <div key={h.id} className="border border-slate-200 rounded-lg p-3">
+            <div key={h.id} className={FRAME}>
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="badge bg-brand-100 text-brand-800">עמוד אב</span>
                 {h.service && <span className="badge bg-amber-100 text-amber-800 inline-flex items-center gap-0.5"><Star size={11} /> עמוד שירות ראשי</span>}
@@ -386,7 +693,7 @@ function SiteMapView({ cid, analysis, onSelect, selection, fix, pageKws, kwStats
               </div>
               {h.why && <Md text={fix(h.why)} className="mt-1 text-slate-700" />}
               {h.children.length > 0 && (
-                <ul className="mt-2 border-r-2 border-brand-100 pr-3 space-y-1.5">
+                <ul className="mt-3 bg-white border border-violet-100 border-r-4 border-r-brand-300 rounded-lg p-3 space-y-2">
                   {h.children.map((c, i) => (
                     <li key={i}>
                       <div className="flex items-center gap-2 flex-wrap text-sm">
@@ -401,8 +708,8 @@ function SiteMapView({ cid, analysis, onSelect, selection, fix, pageKws, kwStats
                 </ul>
               )}
               {h.alternatives.length > 0 && (
-                <div className="mt-2 overflow-x-auto">
-                  <div className="text-xs font-semibold text-slate-600 mb-0.5">חלופות שנשקלו</div>
+                <div className="mt-3 overflow-x-auto bg-white border border-violet-100 border-r-4 border-r-amber-300 rounded-lg p-3">
+                  <div className="text-xs font-semibold text-slate-600 mb-1">חלופות שנשקלו</div>
                   <table className="w-full text-xs border border-slate-200">
                     <thead><tr className="bg-slate-50 text-right"><th className="px-2 py-1 font-medium">חלופה</th><th className="px-2 py-1 font-medium">יתרונות</th><th className="px-2 py-1 font-medium">חסרונות</th></tr></thead>
                     <tbody>{h.alternatives.map((a, i) => (
@@ -416,7 +723,7 @@ function SiteMapView({ cid, analysis, onSelect, selection, fix, pageKws, kwStats
               )}
             </div>
           ))}
-          {analysis.hierarchy.notes && <div className="bg-slate-50 rounded-lg p-3"><div className="text-xs font-semibold text-slate-600 mb-1">הערות על המבנה</div><Md text={fix(analysis.hierarchy.notes)} /></div>}
+          {analysis.hierarchy.notes && <div className={FRAME}><div className="text-xs font-semibold text-slate-600 mb-1">הערות על המבנה</div><Md text={fix(analysis.hierarchy.notes)} /></div>}
         </>
       )}
       <button className="text-xs text-slate-500 hover:text-brand-600 inline-flex items-center gap-1" onClick={() => setShowClusters((s) => !s)}>
@@ -456,9 +763,9 @@ function RecDetailsBlock({ rec, onDetails, linkApproved, onApproveLink }: { rec:
   const appr = useMutation({ mutationFn: (l: RecLink) => onApproveLink(rec, l) });
   const d = rec.details;
   if (!d) return (
-    <div className="mt-2 border border-dashed border-indigo-300 bg-indigo-50/40 rounded-lg p-2 text-sm flex items-center gap-2 flex-wrap">
-      <Link2 size={15} className="text-indigo-600" />
-      <span className="text-indigo-900">קישורים פנימיים, כותרות ותיאורי META ומבנה כותרות לעמודים — עוד לא הוכנו להמלצה הזו.</span>
+    <div className="mt-3 border border-dashed border-sky-400 bg-sky-50 rounded-lg p-3 text-sm flex items-center gap-2 flex-wrap">
+      <Link2 size={15} className="text-sky-700" />
+      <span className="text-sky-900">קישורים פנימיים, כותרות ותיאורי META ומבנה כותרות לעמודים — עוד לא הוכנו להמלצה הזו.</span>
       <button className="btn-secondary text-xs py-1 px-2" onClick={() => gen.mutate()} disabled={gen.isPending}>
         {gen.isPending ? <><Loader2 size={13} className="animate-spin" /> מכין (כחצי דקה)…</> : "הכן עכשיו"}
       </button>
@@ -467,15 +774,15 @@ function RecDetailsBlock({ rec, onDetails, linkApproved, onApproveLink }: { rec:
   );
   const approvedN = d.links.filter((l) => linkApproved(rec, l)).length;
   return (
-    <div className="mt-2 border border-indigo-200 rounded-lg overflow-hidden">
-      <button className="w-full flex items-center justify-between gap-2 px-3 py-2 bg-indigo-50 text-right" onClick={() => setOpen((o) => !o)}>
-        <span className="text-sm font-semibold text-indigo-900 inline-flex items-center gap-1.5"><Link2 size={15} /> קישורים פנימיים ({d.links.length}{approvedN ? ", " + approvedN + " אושרו" : ""}) · כותרות ותיאורי META ({d.meta.length})</span>
-        {open ? <ChevronUp size={16} className="text-indigo-400" /> : <ChevronDown size={16} className="text-indigo-400" />}
+    <div className="mt-3 border border-sky-300 rounded-lg overflow-hidden">
+      <button className="w-full flex items-center justify-between gap-2 px-3 py-2 bg-sky-100 text-right" onClick={() => setOpen((o) => !o)}>
+        <span className="text-sm font-semibold text-sky-900 inline-flex items-center gap-1.5"><Link2 size={15} /> קישורים פנימיים ({d.links.length}{approvedN ? ", " + approvedN + " אושרו" : ""}) · כותרות ותיאורי META ({d.meta.length})</span>
+        {open ? <ChevronUp size={16} className="text-sky-500" /> : <ChevronDown size={16} className="text-sky-500" />}
       </button>
       {open && (
         <div className="p-3 space-y-4 bg-white">
-          <div>
-            <div className="text-sm font-semibold text-slate-800">קישורים פנימיים שכדאי להוסיף באתר</div>
+          <div className="border border-sky-200 border-r-4 border-r-sky-400 bg-sky-50/60 rounded-lg p-3">
+            <div className="text-sm font-semibold text-sky-900">קישורים פנימיים שכדאי להוסיף באתר</div>
             <p className="text-xs text-slate-500 mb-1.5">כל קישור מחזק את עמוד היעד במילה שבעוגן. "אשר קישור פנימי" מעביר אותו מיד להצעות שיפור תוכן; אישור ההמלצה כולה מאשר גם את שאר הקישורים.</p>
             {d.links.length ? (
               <LinksTable links={d.links} action={(l) => linkApproved(rec, l)
@@ -487,16 +794,16 @@ function RecDetailsBlock({ rec, onDetails, linkApproved, onApproveLink }: { rec:
             {appr.isError && <div className="text-xs text-rose-600 mt-1">{(appr.error as Error).message}</div>}
           </div>
           {d.meta.length > 0 && (
-            <div>
-              <div className="text-sm font-semibold text-slate-800 mb-1">כותרת (title) ותיאור META מומלצים — לפי כוונת הגולש, כדי להגדיל הקלקות</div>
+            <div className="border border-teal-200 border-r-4 border-r-teal-400 bg-teal-50/60 rounded-lg p-3">
+              <div className="text-sm font-semibold text-teal-900 mb-1">כותרת (title) ותיאור META מומלצים — לפי כוונת הגולש, כדי להגדיל הקלקות</div>
               <MetaTable metas={d.meta} />
             </div>
           )}
           {d.outlines.length > 0 && (
-            <details className="text-sm">
-              <summary className="cursor-pointer font-semibold text-slate-800">מבנה כותרות (H1 / H2 / H3) לעמודי התוכן ({d.outlines.length})</summary>
+            <details className="text-sm border border-amber-200 border-r-4 border-r-amber-400 bg-amber-50/60 rounded-lg p-3">
+              <summary className="cursor-pointer font-semibold text-amber-900">מבנה כותרות (H1 / H2 / H3) לעמודי התוכן ({d.outlines.length})</summary>
               {d.outlines.map((o, i) => (
-                <div key={i} className="mt-2 border border-slate-100 rounded p-2">
+                <div key={i} className="mt-2 border border-amber-100 bg-white rounded p-2">
                   <div className="text-xs text-slate-500">{o.page_label}</div>
                   <div><b>H1:</b> {o.h1}</div>
                   {o.sections.map((s, j) => <div key={j} className="mr-3">H2: {s.h2}{s.h3.length ? <span className="text-slate-500"> — H3: {s.h3.join(" · ")}</span> : null}</div>)}
@@ -521,11 +828,11 @@ function RecsByHub({ recs, hubOrder, selection, ...cardProps }: { recs: Structur
   for (const r of recs) { const h = r.hub || REC_TYPE_LABEL[r.type] || "אחר"; if (!groups.has(h)) groups.set(h, []); groups.get(h)!.push(r); }
   const order = [...hubOrder.filter((h) => groups.has(h)), ...[...groups.keys()].filter((h) => !hubOrder.includes(h))];
   return (
-    <div className="space-y-4">
+    <div className="space-y-8">
       {order.map((h) => (
         <div key={h}>
-          <h4 className="text-sm font-semibold text-slate-700 mb-2 flex items-center gap-1.5"><Network size={14} className="text-brand-600" /> {h} ({groups.get(h)!.length})</h4>
-          <div className="space-y-2">{groups.get(h)!.map((r) => <RecCard impr={impr(r)} key={r.key} rec={r} selected={selection?.key === r.key} {...cardProps} />)}</div>
+          <h4 className="text-sm font-semibold text-slate-700 mb-3 flex items-center gap-1.5"><Network size={14} className="text-brand-600" /> {h} ({groups.get(h)!.length})</h4>
+          <div className="space-y-5">{groups.get(h)!.map((r) => <RecCard impr={impr(r)} key={r.key} rec={r} selected={selection?.key === r.key} {...cardProps} />)}</div>
         </div>
       ))}
     </div>
@@ -543,7 +850,7 @@ function ActionList({ actions, keywords, kwStats }: { actions: StructureAction[]
   const totImpr = rows.reduce((n, k) => n + (kwStats(k).impressions || 0), 0);
   return (
     <div className="overflow-x-auto">
-      <table className="w-full text-xs border border-slate-200">
+      <table className="w-full text-xs border border-slate-200 bg-white">
         <thead><tr className="bg-slate-50 text-right">
           <th className="px-2 py-1 font-medium">מילת מפתח</th>
           <th className="px-2 py-1 font-medium">חשיפות</th>
@@ -593,7 +900,7 @@ function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, 
   const c = SELECTED_COLOR;
 
   return (
-    <div className="rounded-lg border p-3" style={selected ? { background: c.bg, borderColor: c.border, borderRightWidth: 5 } : { borderColor: "#e2e8f0" }}>
+    <div className={FRAME} style={selected ? { borderColor: c.border, borderRightWidth: 7 } : undefined}>
       <div className="flex items-center gap-2 flex-wrap">
         <span className="font-semibold text-slate-900">{rec.title}</span>
         <span className="badge bg-slate-100 text-slate-600">{REC_TYPE_LABEL[rec.type] || rec.type}</span>
@@ -608,8 +915,8 @@ function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, 
       <div className="mt-2"><ActionList actions={rec.actions} keywords={rec.keywords} kwStats={kwStats} /></div>
       <RecDetailsBlock rec={rec} onDetails={onDetails} linkApproved={linkApproved} onApproveLink={onApproveLink} />
 
-      <div className="flex flex-wrap gap-3 mt-2">
-        <button className="text-sm font-medium inline-flex items-center gap-1 text-amber-700 hover:underline" onClick={() => onToggle(rec)}>
+      <div className="flex flex-wrap gap-3 mt-3 items-center">
+        <button className="text-sm font-medium inline-flex items-center gap-1 text-orange-800 bg-orange-100 border border-orange-200 rounded-lg px-2.5 py-1 hover:bg-orange-200" onClick={() => onToggle(rec)}>
           {selected ? <EyeOff size={14} /> : <Eye size={14} />} {selected ? "סגור" : `שיקולים, מילים ועמודים (${rec.keywords.length})`}
         </button>
         <button className="text-sm inline-flex items-center gap-1 text-brand-700 hover:underline" onClick={() => onAsk(rec)}><MessageCircle size={14} /> שאל על ההמלצה בשיחה</button>
@@ -621,19 +928,20 @@ function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, 
       {save.isError && !selected && <div className="text-sm text-rose-600 mt-1">שגיאה: {(save.error as Error).message}</div>}
 
       {selected && (
-        <div className="mt-3 space-y-3">
+        <div className="mt-3 space-y-3 border border-orange-200 bg-orange-50 rounded-xl p-3">
+          <div className="text-sm font-semibold text-orange-900">שיקולים, מילים ועמודים</div>
           <Considerations c={rec.considerations} />
-          {rec.extra_steps && <div className="bg-white border border-slate-200 rounded-lg p-3"><div className="text-sm font-semibold text-slate-800 mb-1">צעדים נוספים</div><Md text={rec.extra_steps} /></div>}
+          {rec.extra_steps && <div className="bg-white border border-slate-200 border-r-4 border-r-slate-400 rounded-lg p-3"><div className="text-sm font-semibold text-slate-800 mb-1">צעדים נוספים</div><Md text={rec.extra_steps} /></div>}
           {rec.intent_analysis && (
-            <details className="bg-white border border-slate-200 rounded-lg p-3">
-              <summary className="cursor-pointer text-sm font-semibold text-brand-700">כוונת המשתמש של הקבוצה (מפורט)</summary>
+            <details className="bg-fuchsia-50 border border-fuchsia-200 border-r-4 border-r-fuchsia-400 rounded-lg p-3">
+              <summary className="cursor-pointer text-sm font-semibold text-fuchsia-900">כוונת המשתמש של הקבוצה (מפורט)</summary>
               <div className="mt-2"><Md text={rec.intent_analysis} /></div>
             </details>
           )}
           {rec.keywords.length > 0 && (
             <>
               <p className="text-xs text-amber-800">המילים של ההמלצה מסומנות בצבע הזה גם בטבלה למטה.</p>
-              <div className="space-y-3 bg-white/70 rounded-lg p-2">{renderCards(rec.keywords)}</div>
+              <div className="space-y-3 bg-white border border-yellow-200 border-r-4 border-r-yellow-400 rounded-lg p-3">{renderCards(rec.keywords)}</div>
             </>
           )}
 

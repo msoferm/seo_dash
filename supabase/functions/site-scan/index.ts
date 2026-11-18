@@ -185,9 +185,43 @@ Deno.serve(async (req) => {
   if (cors) return cors;
   try {
     await requireTeamMember(req);
-    const { client_id } = await req.json();
+    const { client_id, urls } = await req.json();
     if (!client_id) return errorResponse("חסר client_id", 400);
     const sb = serviceClient();
+    // "סרוק עמודי שירות ראשיים": read just these pages now (no full-scan record, so the scan history and its
+    // new/removed comparison are untouched). A page that can't be read keeps the text it already has.
+    if (Array.isArray(urls) && urls.length) {
+      const { data: client } = await sb.from("clients").select("domain").eq("id", client_id).maybeSingle();
+      const host = (() => { try { return new URL(normalizeSite(String(client?.domain || "").replace(/^sc-domain:/, ""))).host.replace(/^www\./, "").toLowerCase(); } catch { return ""; } })();
+      const key = (u: string) => { let p = String(u || ""); try { p = decodeURIComponent(p); } catch { /* keep */ } return p.replace(/^https?:\/\/(www\.)?/i, "").replace(/\/+$/, "").toLowerCase(); };
+      const { data: existing } = await sb.from("pages").select("url").eq("client_id", client_id);
+      const stored = new Map<string, string>(((existing || []) as any[]).map((p) => [key(p.url), p.url]));
+      const list = [...new Set((urls as unknown[]).map((u) => String(u || "").trim()).filter(Boolean))].slice(0, 30);
+      const now = new Date().toISOString();
+      const results: any[] = new Array(list.length);
+      let idx = 0;
+      const worker = async () => {
+        while (idx < list.length) {
+          const i = idx++; const raw = list[i];
+          let u: URL;
+          try { u = new URL(raw); } catch { results[i] = { url: raw, ok: false, issue: "כתובת לא תקינה" }; continue; }
+          if (host && u.host.replace(/^www\./, "").toLowerCase() !== host) { results[i] = { url: raw, ok: false, issue: `הכתובת אינה באתר של הלקוח (${host})` }; continue; }
+          const live = await readLive(u.toString());
+          if ("error" in live) { results[i] = { url: raw, ok: false, issue: live.error }; continue; }
+          const n = words(live.text);
+          if (n < 30) { results[i] = { url: raw, ok: false, words: n, issue: "כמעט אין טקסט בעמוד (ייתכן שהתוכן נטען ב-JavaScript). הטקסט השמור לא שונה." }; continue; }
+          const issue = live.noindex ? "העמוד מסומן noindex (גוגל לא אמור לאנדקס אותו)"
+            : live.finalUrl.replace(/\/+$/, "") !== u.toString().replace(/\/+$/, "") ? `מפנה לכתובת אחרת: ${decodeURIComponent(live.finalUrl).slice(0, 120)}` : null;
+          const { error } = await sb.from("pages").upsert({
+            client_id, url: stored.get(key(raw)) || u.toString(), title: live.title.slice(0, 500) || null, meta_description: live.meta.slice(0, 500) || null, h1: live.h1.slice(0, 300) || null,
+            word_count: n, content_text: live.text.slice(0, TEXT_CAP), text_scanned_at: now, scan_error: issue, page_elements: live.elements, last_crawled: now, last_full_crawl: now,
+          }, { onConflict: "client_id,url" });
+          results[i] = error ? { url: raw, ok: false, issue: `השמירה נכשלה: ${error.message}` } : { url: raw, ok: true, words: n, title: live.h1 || live.title, issue };
+        }
+      };
+      await Promise.all([worker(), worker(), worker(), worker(), worker()]);
+      return jsonResponse({ pages: results });
+    }
     const { data: row, error } = await sb.from("site_scans").insert({ client_id, status: "running" }).select("id").single();
     if (error) throw error;
     const work = scan(sb, client_id, row.id).catch(async (e) => {
