@@ -18,10 +18,11 @@
  * pages in the site map, and recommendations strengthen them — a service keyword is never moved to an article.
  * rev: 2026-11-19a (service stage: small-sample positions flagged, service-vs-information ambiguity returned as `unsure`)
  * rev: 2026-11-18b (third state "mention": the service page only mentions the keyword and links to its owner page; internal-link rules; service-page role)
+ * rev: 2026-11-19c (rec_details: kept alive while it runs + links and titles/outlines generated in parallel — it took over 150s)
  * rev: 2026-11-18a (stage "service_kws": the team chooses which keywords compete on each main service page)
  * rev: 2026-11-17a
  */
-import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse, keepAliveJson } from "../_shared/cors.ts";
 import { FRAMEWORK } from "../_shared/intent_framework.ts";
 import { requireTeamMember } from "../_shared/supabase.ts";
 import { callClaude, DEFAULT_MODEL, textOf, extractJson, type Message, type ToolDefinition } from "../_shared/anthropic.ts";
@@ -520,8 +521,15 @@ Deno.serve(async (req) => {
         '"meta":[{"page":"<מזהה או new>","new_title":"<כותרת>","new_meta":"<תיאור>","why":"<למה זה מתאים לכוונה ויביא יותר הקלקות>"}],' +
         '"outlines":[{"page":"<מזהה או new>","h1":"<H1>","sections":[{"h2":"<H2>","h3":["<H3>"]}],"must_include":["<מה חייב להיות בעמוד>"]}]}. ' +
         "בטקסט כתוב נתיבי עמודים ולא מזהים.";
-      const resp = await callWithRetry(ask, 9000);
-      const raw = textOf(resp);
+      // Two calls in parallel (links | titles + outlines), and the response is kept alive while they run:
+      // one call for all three parts took longer than the platform's 150s idle limit.
+      return keepAliveJson(async () => {
+      const [r1, r2] = await Promise.all([
+        callWithRetry(ask + "\n\nבתשובה הזו החזר רק את חלק 1 (links). meta ו-outlines — מערכים ריקים.", 6000),
+        callWithRetry(ask + "\n\nבתשובה הזו החזר רק את חלקים 2 ו-3 (meta ו-outlines). links — מערך ריק.", 7000),
+      ]);
+      const rawLinks = textOf(r1), raw = textOf(r2);
+      const resp = { stop_reason: `${r1.stop_reason}/${r2.stop_reason}` };
       const pageOf = (p: unknown) => { const s = String(p || "").trim(); return !s || s.toLowerCase() === "new" ? null : resolve(s); };
       const label = (u: string | null) => (u ? decodePath(u) : `עמוד חדש: ${newTitle || "עמוד חדש"}`);
       // Every link is checked against the real page text: a "quoted" sentence that isn't on the page (or doesn't
@@ -530,7 +538,7 @@ Deno.serve(async (req) => {
       const anchorTo = new Map<string, string>();
       const svcOut = new Map<string, number>();
       const pairs = new Set<string>();
-      const links = parseObj(raw, "links").map((l: any) => {
+      const links = parseObj(rawLinks, "links").map((l: any) => {
         const from = pageOf(l.from), toU = pageOf(l.to);
         const anchor = String(l.anchor || "").trim();
         let existing = unId(l.existing_text || "").trim(), fresh = unId(l.new_text || "").trim();
@@ -561,10 +569,12 @@ Deno.serve(async (req) => {
       const details = { links, meta, outlines, at: new Date().toISOString() };
       // Keep it on the recommendation so it's generated once.
       if (analysisRow?.recs?.some((r: any) => r.key === rec.key)) {
-        const { data: row } = await sb.from("structure_ai_analysis").select("recs").eq("client_id", client_id).maybeSingle();
-        if (row) await sb.from("structure_ai_analysis").update({ recs: (row.recs || []).map((r: any) => (r.key === rec.key ? { ...r, details } : r)) }).eq("client_id", client_id);
+        // One statement, so recommendations prepared in parallel don't overwrite each other.
+        const { error: se } = await sb.rpc("set_structure_rec_details", { p_client_id: client_id, p_key: rec.key, p_details: details });
+        if (se) throw se;
       }
-      return jsonResponse({ details, stop: resp.stop_reason });
+      return { details, stop: resp.stop_reason };
+      });
     }
 
     if (analyze) {

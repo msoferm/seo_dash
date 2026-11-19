@@ -1,7 +1,7 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Sparkles, Loader2, Check, PencilLine, StickyNote, Eye, EyeOff, ExternalLink, CheckCircle2, Bot, Network, ListChecks, MessageCircle, FilePlus, ChevronDown, ChevronUp, PlayCircle, Link2, Star, X, Plus, ScanSearch, ArrowLeft, Lightbulb } from "lucide-react";
+import { Sparkles, Loader2, Check, PencilLine, StickyNote, Eye, EyeOff, ExternalLink, CheckCircle2, Bot, Network, ListChecks, MessageCircle, FilePlus, ChevronDown, ChevronUp, PlayCircle, Link2, Star, X, Plus, ScanSearch, ArrowLeft, Lightbulb, PartyPopper } from "lucide-react";
 import * as api from "../api";
 import type { StructureAction, StructureDecision, StructureRec, StructureAnalysis, RecLink, ServiceKws, ServiceKwPage, ServiceKwItem, ServiceKwMode, Client } from "../api";
 import { LinksTable, MetaTable } from "./WritingGuideView";
@@ -62,6 +62,8 @@ function serviceList(client: Client | null | undefined, pageOptions: { url: stri
 }
 /** Every recommendation / site-map block sits in one soft frame that also wraps whatever is opened inside it. */
 const FRAME = "rounded-2xl border-2 border-violet-200 bg-violet-50 p-5";
+/** An approved recommendation: same frame, green. */
+const FRAME_OK = "rounded-2xl border-2 border-emerald-300 bg-emerald-50 p-5";
 
 /** Add a unit's recommendations to the list without repeating work: a keyword belongs to one recommendation
  *  only (the first that claimed it), and a keyword-less structure recommendation about the same pages isn't repeated. */
@@ -118,6 +120,10 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
   const [err, setErr] = useState<string | null>(null);
   const [ask, setAsk] = useState<{ text: string; id: number } | null>(null);
   const [typeFilter, setTypeFilter] = useState<string | null>(null);
+  // "הניתוח הסתיים בהצלחה" (stays until closed) and short on-screen messages (approval etc.).
+  const [okMsg, setOkMsg] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 6000); return () => clearTimeout(t); }, [toast]);
   const refresh = () => qc.invalidateQueries({ queryKey: ["structure-analysis", cid] });
   const { data: client } = useQuery({ queryKey: ["client", cid], queryFn: () => api.getClient(cid), enabled: !!cid });
   const svc = analysis?.service_kws ?? null;
@@ -128,6 +134,22 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
   const { data: engineRecs } = useQuery({ queryKey: ["recs", cid], queryFn: () => api.listRecommendations(cid), enabled: !!cid });
   const approvedLinks = new Set((engineRecs || []).filter((r) => r.type === "internal_link" && r.brief?.link).map((r) => `${r.rec_key}#${api.linkKey(r.brief!.link!)}`));
   const genDetails = async (r: StructureRec) => { const d = await api.structureRecDetails(cid, from, to, r); await refresh(); return d; };
+  /** All at once: three recommendations in parallel; each result is saved by itself on the server as it ends. */
+  const detailsAll = async (list: StructureRec[]) => {
+    setErr(null); setOkMsg(null);
+    const label = "מכין קישורים פנימיים, כותרות ומבנה כותרות לכל ההמלצות";
+    let done = 0; const failed: string[] = [];
+    setProg({ label, done: 0, total: list.length });
+    try {
+      await pool(list, async (r) => {
+        try { await api.structureRecDetails(cid, from, to, r); await refresh(); }
+        catch (e) { failed.push(`${r.title} (${((e as Error).message || "").slice(0, 100)})`); }
+        setProg({ label, done: ++done, total: list.length });
+      });
+    } finally { setProg(null); refresh(); }
+    if (failed.length) setErr(`${failed.length} המלצות לא הוכנו: ${failed.join(" · ")}. אפשר ללחוץ שוב על הכפתור כדי להשלים רק אותן.`);
+    else { const m = `הסריקה הסתיימה בהצלחה: קישורים פנימיים, כותרות ומבנה כותרות מוכנים ל-${list.length} המלצות.`; setOkMsg(m); setToast(m); }
+  };
   const detailProps = {
     onDetails: async (r: StructureRec) => { await genDetails(r); },
     linkApproved: (r: StructureRec, l: RecLink) => approvedLinks.has(`${r.key}#${api.linkKey(l)}`),
@@ -204,7 +226,7 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
   /** The staged pipeline. `resume` continues from what is already saved. It stops after stage 2 and waits for the
    *  team to choose the keywords of the service pages ("המשך להשלמת הסריקה" continues from there). */
   const runAll = async (resume: boolean) => {
-    setErr(null); setTab("map");
+    setErr(null); setOkMsg(null); setTab("map");
     try {
       if (!client) throw new Error("נתוני הלקוח עוד נטענים, נסה שוב בעוד רגע");
       let a: StructureAnalysis | null = resume ? await api.getStructureAnalysis(cid) : null;
@@ -229,6 +251,7 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
           await runServiceStage(a?.service_kws ?? null);
           await refresh();
           setTab("service");
+          setToast("המיפוי הסתיים. עכשיו בחר את מילות עמודי השירות ולחץ \"המשך להשלמת הסריקה\".");
           return;
         }
       }
@@ -266,8 +289,12 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
       await refresh();
       const nFailed = Object.keys(failed).length;
       if (nFailed) setErr(`${nFailed} חלקים לא הושלמו: ${Object.entries(failed).map(([u, m]) => `${unitLabel(fresh, u)} (${m.slice(0, 120)})`).join(" · ")}. אפשר ללחוץ "המשך את הניתוח" כדי להשלים רק אותם.`);
-      await fillIntents(recs);
+      const final = await fillIntents(recs);
       setTab("recs");
+      if (!nFailed) {
+        const m = `הניתוח הסתיים בהצלחה. נמצאו ${final.length} המלצות, ממוינות לפי עדיפות.`;
+        setOkMsg(m); setToast(m);
+      }
     } catch (e) {
       setErr(`${(e as Error).message}. אפשר ללחוץ "המשך את הניתוח" כדי להמשיך מאיפה שעצר.`);
     } finally { setProg(null); refresh(); }
@@ -323,6 +350,12 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
             </div>
           )}
           {err && <div className="mt-3 text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">{err}</div>}
+          {okMsg && !prog && (
+            <div className="mt-3 text-sm font-medium text-emerald-900 bg-emerald-50 border border-emerald-300 rounded-lg px-3 py-2 flex items-center gap-2">
+              <PartyPopper size={16} className="shrink-0 text-emerald-600" /> <span className="flex-1">{okMsg}</span>
+              <button className="text-emerald-700 hover:text-emerald-900 p-0.5" title="סגור" onClick={() => setOkMsg(null)}><X size={15} /></button>
+            </div>
+          )}
           {!err && !prog && awaitingService && (
             <div className="mt-3 text-sm text-violet-900 bg-violet-50 border border-violet-200 rounded-lg px-3 py-2 flex items-center gap-2 flex-wrap">
               <Lightbulb size={15} className="shrink-0" />
@@ -365,12 +398,13 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
             )}
             {activeTab === "map" && <SiteMapView cid={cid} analysis={analysis ?? null} onSelect={onSelect} selection={selection} fix={fix} pageKws={pageKws} kwStats={kwStats} />}
             {activeTab === "recs" && (
-              recs.length === 0 ? (
+              allRecs.length === 0 ? (
                 <p className="text-sm text-slate-400">{analysis?.map ? "אין המלצות פתוחות." : 'עדיין לא בוצע ניתוח. לחץ "ניתוח AI כולל".'}</p>
               ) : (
                 <>
                 <RecsSummary recs={recs} accepted={decisions.length} kwStats={kwStats} filter={typeFilter} setFilter={setTypeFilter} cid={cid} />
-                <RecsByHub recs={typeFilter ? recs.filter((r) => r.type === typeFilter || (typeFilter === "new_page" && r.actions.some((a) => !a.page_url))) : recs} hubOrder={(analysis?.hierarchy?.hubs || []).map((h) => h.name)} selection={selection}
+                <DetailsAllBar recs={recs} busy={!!prog} onRun={detailsAll} />
+                <RecsByHub decisionOf={(k) => decisions.find((d) => d.rec_key === k)} recs={typeFilter ? allRecs.filter((r) => r.type === typeFilter || (typeFilter === "new_page" && r.actions.some((a) => !a.page_url))) : recs} hubOrder={(analysis?.hierarchy?.hubs || []).map((h) => h.name)} selection={selection}
                   onToggle={(r) => onSelect(selection?.key === r.key ? null : { key: r.key, keywords: r.keywords })}
                   renderCards={renderCards} pageOptions={pageOptions} onAsk={askAbout} kwStats={kwStats} {...detailProps}
                   onAccept={async (r, p) => {
@@ -378,8 +412,9 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
                     let full = r;
                     if (!r.details) { try { full = { ...r, details: await genDetails(r) }; } catch (e) { throw new Error(`לא הצלחתי להכין קישורים פנימיים וכותרות להמלצה (${(e as Error).message}). נסה שוב.`); } }
                     await api.acceptStructureDecision(cid, full, { ...p, color: nextColor, kwStat: (k) => { const s = kwStats(k); return { impressions: s.impressions, position: s.position ?? null }; } });
-                    ["structure-decisions", "kw-targets", "recs", "tasks"].forEach((k) => qc.invalidateQueries({ queryKey: [k, cid] }));
+                    await Promise.all(["structure-decisions", "kw-targets", "recs", "tasks"].map((k) => qc.invalidateQueries({ queryKey: [k, cid] })));
                     onSelect(null);
+                    setToast(`ההמלצה "${r.title}" אושרה ועברה להצעות שיפור תוכן.`);
                   }} />
                 </>
               )
@@ -390,6 +425,30 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
             </div>
           </div>
         </>
+      )}
+      {toast && (
+        <div role="status" className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 max-w-lg w-[calc(100%-2rem)] bg-emerald-600 text-white rounded-xl shadow-lg px-4 py-3 flex items-center gap-2 text-sm">
+          <CheckCircle2 size={18} className="shrink-0" /> <span className="flex-1">{toast}</span>
+          <button className="p-0.5 opacity-80 hover:opacity-100" title="סגור" onClick={() => setToast(null)}><X size={15} /></button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** "סרוק קישורים פנימיים לכל ההמלצות": prepares links + titles + outlines for every open recommendation that has none. */
+function DetailsAllBar({ recs, busy, onRun }: { recs: StructureRec[]; busy: boolean; onRun: (list: StructureRec[]) => Promise<void> }) {
+  const missing = recs.filter((r) => !r.details);
+  const ready = recs.length - missing.length;
+  return (
+    <div className="mb-3 flex items-center gap-2 flex-wrap text-sm bg-indigo-50 border border-indigo-200 rounded-lg px-3 py-2">
+      <Link2 size={15} className="text-indigo-700 shrink-0" />
+      <span className="text-indigo-900">קישורים פנימיים, כותרות ומבנה כותרות: מוכנים ל-{ready} מתוך {recs.length} המלצות פתוחות.</span>
+      {missing.length > 0 && (
+        <button className="btn-primary text-xs py-1 px-2.5 mr-auto" disabled={busy} onClick={() => onRun(missing)}
+          title="מכין לכל ההמלצות הפתוחות שעוד אין להן את הקישורים הפנימיים, הכותרות ותיאורי המטא ומבנה הכותרות. אפשר להמשיך לעבוד בזמן הזה.">
+          <ScanSearch size={14} /> סרוק קישורים פנימיים לכל ההמלצות ({missing.length})
+        </button>
       )}
     </div>
   );
@@ -816,6 +875,8 @@ function SiteMapView({ cid, analysis, onSelect, selection, fix, pageKws, kwStats
 }
 
 type CardProps = {
+  /** The decision of an approved recommendation (approved ones stay in the list, coloured green). */
+  decisionOf: (key: string) => StructureDecision | undefined;
   onToggle: (r: StructureRec) => void; renderCards: (k: string[]) => ReactNode;
   pageOptions: { url: string; label: string }[];
   onAccept: (r: StructureRec, p: { actions: StructureAction[]; mode: "full" | "partial" | "note"; note: string | null }) => Promise<void>;
@@ -894,7 +955,8 @@ function RecsByHub({ recs, hubOrder, selection, ...cardProps }: { recs: Structur
   const groups = new Map<string, StructureRec[]>();
   const P = { high: 0, medium: 1, low: 2 } as const;
   const impr = (r: StructureRec) => r.keywords.reduce((n, k) => n + cardProps.kwStats(k).impressions, 0);
-  recs = [...recs].sort((a, b) => (P[a.priority] ?? 1) - (P[b.priority] ?? 1) || impr(b) - impr(a));
+  const ok = (r: StructureRec) => (cardProps.decisionOf(r.key) ? 1 : 0);
+  recs = [...recs].sort((a, b) => ok(a) - ok(b) || (P[a.priority] ?? 1) - (P[b.priority] ?? 1) || impr(b) - impr(a));
   for (const r of recs) { const h = r.hub || REC_TYPE_LABEL[r.type] || "אחר"; if (!groups.has(h)) groups.set(h, []); groups.get(h)!.push(r); }
   const order = [...hubOrder.filter((h) => groups.has(h)), ...[...groups.keys()].filter((h) => !hubOrder.includes(h))];
   return (
@@ -954,8 +1016,12 @@ function ActionList({ actions, keywords, kwStats }: { actions: StructureAction[]
   );
 }
 
-function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, onAsk, kwStats, impr, onDetails, linkApproved, onApproveLink }: { rec: StructureRec; selected: boolean; impr: number } & CardProps) {
+function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, onAsk, kwStats, impr, onDetails, linkApproved, onApproveLink, decisionOf }: { rec: StructureRec; selected: boolean; impr: number } & CardProps) {
   const [mode, setMode] = useState<null | "partial" | "note">(null);
+  // Closed by default (only the title line); opened by the button, or when the recommendation is picked elsewhere.
+  const [open, setOpen] = useState(false);
+  useEffect(() => { if (selected) setOpen(true); }, [selected]);
+  const decision = decisionOf(rec.key);
   const [note, setNote] = useState("");
   const SKIP = "__skip__", NEW = "__new__";
   const [choice, setChoice] = useState<Record<string, string>>(() => {
@@ -970,19 +1036,32 @@ function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, 
   const c = SELECTED_COLOR;
 
   return (
-    <div className={FRAME} style={selected ? { borderColor: c.border, borderRightWidth: 7 } : undefined}>
+    <div className={decision ? FRAME_OK : FRAME} style={selected ? { borderColor: c.border, borderRightWidth: 7 } : undefined}>
       <div className="flex items-center gap-2 flex-wrap">
-        <span className="font-semibold text-slate-900">{rec.title}</span>
+        <button className="font-semibold text-slate-900 text-right inline-flex items-center gap-1.5 hover:text-brand-700" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+          {open ? <ChevronUp size={16} className="shrink-0 text-slate-500" /> : <ChevronDown size={16} className="shrink-0 text-slate-500" />} {rec.title}
+        </button>
+        {decision && <span className="badge bg-emerald-600 text-white inline-flex items-center gap-1"><CheckCircle2 size={12} /> אושרה ב-{new Date(decision.created_at).toLocaleString("he-IL", { dateStyle: "short", timeStyle: "short" })}</span>}
         <span className="badge bg-slate-100 text-slate-600">{REC_TYPE_LABEL[rec.type] || rec.type}</span>
         {impr > 0 && <span className="badge bg-sky-50 text-sky-700" title="סכום החשיפות של כל המילים בהמלצה">{impr.toLocaleString("he-IL")} חשיפות בסך הכל</span>}
         <span className={`badge ${rec.priority === "high" ? "bg-rose-50 text-rose-600" : rec.priority === "low" ? "bg-slate-100 text-slate-500" : "bg-amber-50 text-amber-700"}`}>{PRI[rec.priority]}</span>
+        <button className="mr-auto text-xs font-medium inline-flex items-center gap-1 text-violet-800 bg-white border border-violet-200 rounded-lg px-2 py-1 hover:bg-violet-100" onClick={() => setOpen((o) => !o)}>
+          {open ? <><ChevronUp size={13} /> סגור</> : <><ChevronDown size={13} /> פתח</>}
+        </button>
       </div>
+      {open && (<>
       <div className={`mt-1.5 text-sm font-semibold inline-flex items-center gap-1 ${rec.type === "new_page" || rec.actions.some((a) => !a.page_url) ? "text-violet-700" : "text-slate-800"}`}>
         מה עושים: {rec.actions.some((a) => !a.page_url) && rec.type !== "new_page" ? `${DO_LABEL[rec.type] || ""} + צריך ליצור עמוד חדש` : (DO_LABEL[rec.type] || rec.type)}
       </div>
       {rec.explanation && <Md text={rec.explanation} className="mt-1" />}
       {rec.new_page_title && <div className="text-sm text-violet-700 mt-1"><b>שם מוצע לעמוד החדש:</b> {rec.new_page_title}</div>}
       <div className="mt-2"><ActionList actions={rec.actions} keywords={rec.keywords} kwStats={kwStats} /></div>
+      {rec.considerations?.intent?.trim() && (
+        <div className="mt-2 bg-white border border-fuchsia-200 border-r-4 border-r-fuchsia-400 rounded-lg px-3 py-2">
+          <div className="text-xs font-semibold text-fuchsia-900 mb-0.5">סיכום כוונת המשתמש</div>
+          <p className="text-sm text-slate-700 leading-relaxed">{rec.considerations.intent.trim()}</p>
+        </div>
+      )}
       <RecDetailsBlock rec={rec} onDetails={onDetails} linkApproved={linkApproved} onApproveLink={onApproveLink} />
 
       <div className="flex flex-wrap gap-3 mt-3 items-center">
@@ -990,14 +1069,18 @@ function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, 
           {selected ? <EyeOff size={14} /> : <Eye size={14} />} {selected ? "סגור" : `שיקולים, מילים ועמודים (${rec.keywords.length})`}
         </button>
         <button className="text-sm inline-flex items-center gap-1 text-brand-700 hover:underline" onClick={() => onAsk(rec)}><MessageCircle size={14} /> שאל על ההמלצה בשיחה</button>
+        {decision ? (
+          <span className="text-sm text-emerald-800 inline-flex items-center gap-1"><CheckCircle2 size={14} /> ההמלצה אושרה ועברה להצעות שיפור תוכן. ביטול: בלשונית כוונת המשתמש.</span>
+        ) : (
         <button className="btn-primary text-sm py-1 px-3" disabled={save.isPending} onClick={() => save.mutate({ actions: rec.actions, mode: "full", note: null })}
           title="שומר את כל ההמלצה (מה עושים, מילים, עמודים, כוונת משתמש, קישורים, כותרות) ומעביר אותה מפורטת להצעות שיפור תוכן">
           {save.isPending ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} {save.isPending ? (rec.details ? "מאשר…" : "מכין פירוט מלא ומאשר…") : "אשר המלצה"}
         </button>
+        )}
       </div>
       {save.isError && !selected && <div className="text-sm text-rose-600 mt-1">שגיאה: {(save.error as Error).message}</div>}
 
-      {selected && (
+      {selected && !decision && (
         <div className="mt-3 space-y-3 border border-orange-200 bg-orange-50 rounded-xl p-3">
           <div className="text-sm font-semibold text-orange-900">שיקולים, מילים ועמודים</div>
           <Considerations c={rec.considerations} />
@@ -1053,6 +1136,7 @@ function RecCard({ rec, selected, onToggle, renderCards, pageOptions, onAccept, 
           {save.isError && <div className="text-sm text-rose-600">שגיאה: {(save.error as Error).message}</div>}
         </div>
       )}
+      </>)}
     </div>
   );
 }

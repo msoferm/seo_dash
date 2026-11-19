@@ -11,6 +11,7 @@ import { WORD_OPTIONS } from "./RecEnginePage";
 import * as api from "../api";
 import type { Task, Level, RecStatus } from "../api";
 import PageHeader from "../components/PageHeader";
+import ResetButton from "../components/ResetButton";
 import DataSourceBanner from "../components/DataSourceBanner";
 import Linkify from "../components/Linkify";
 import Spinner from "../components/Spinner";
@@ -338,6 +339,7 @@ export default function TasksPage() {
               <Upload size={18} /> העלה קובץ משימות
               <input ref={fileRef} type="file" accept=".txt,.csv" className="hidden" onChange={handleFile} />
             </label>
+            <ResetButton cid={cid} scope="tasks" />
           </>
         }
       />

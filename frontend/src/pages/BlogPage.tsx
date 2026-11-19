@@ -7,6 +7,7 @@ import { Newspaper, Loader2, Plug, Check, ExternalLink, Trash2, Send, CalendarCl
 import * as api from "../api";
 import type { BlogPost } from "../api";
 import PageHeader from "../components/PageHeader";
+import ResetButton from "../components/ResetButton";
 import Spinner from "../components/Spinner";
 import ArticleEditor, { type ArticleEditorHandle } from "../components/ArticleEditor";
 import TaskAssistant, { AssistantFab } from "./TaskAssistant";
@@ -446,7 +447,7 @@ export default function BlogPage() {
 
   return (
     <div>
-      <PageHeader title="בלוג אוטומטי" subtitle={client ? `${client.name} · מאמר SEO חדש כל שבוע ל-WordPress` : "בלוג אוטומטי"} />
+      <PageHeader title="בלוג אוטומטי" subtitle={client ? `${client.name} · מאמר SEO חדש כל שבוע ל-WordPress` : "בלוג אוטומטי"} actions={<ResetButton cid={cid} scope="blog" />} />
 
       {isLoading ? (
         <Spinner />

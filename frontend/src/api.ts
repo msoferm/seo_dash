@@ -2107,9 +2107,23 @@ export interface RecOutline { page_url: string | null; page_label: string; h1: s
 export interface RecDetails { links: RecLink[]; meta: RecMeta[]; outlines: RecOutline[]; at: string }
 /** A link's identity is its page pair — rewording the anchor doesn't make it a new link. */
 export const linkKey = (l: RecLink) => `${svcKey(l.from_url || "")}|${l.to_url ? svcKey(l.to_url) : "new"}`;
+/** "איפוס" (tasks): all content jobs, work-plan tasks, SEO-tools audit issues and structure approvals of a client.
+ *  One transaction; every deleted row is copied to reset_archive first. */
+export async function resetClientTasks(clientId: number): Promise<{ recommendations: number; tasks: number; audit_issues: number; decisions: number }> {
+  const { data, error } = await supabase.rpc("reset_client_tasks", { p_client_id: clientId });
+  if (error) throw error;
+  return data as any;
+}
+/** "איפוס" (blog): all blog posts/proposals and folders of a client (backed up first). WordPress is not touched. */
+export async function resetClientBlog(clientId: number): Promise<{ posts: number; folders: number }> {
+  const { data, error } = await supabase.rpc("reset_client_blog", { p_client_id: clientId });
+  if (error) throw error;
+  return data as any;
+}
 /** Internal links + title/meta + heading outlines for one recommendation (generated once, saved on it). */
 export async function structureRecDetails(clientId: number, from: string, to: string, rec: StructureRec): Promise<RecDetails> {
-  const r = await invokeFn("structure-chat", { client_id: clientId, from, to, action: "rec_details", rec_key: rec.key, rec });
+  // Can take a few minutes; the server keeps the connection alive while it works.
+  const r = await invokeLongFn("structure-chat", { client_id: clientId, from, to, action: "rec_details", rec_key: rec.key, rec });
   return r.details as RecDetails;
 }
 export interface StructureConsiderations {

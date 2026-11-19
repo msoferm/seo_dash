@@ -5,6 +5,7 @@ import { Loader2, Wrench, Pencil, CheckCheck, MessageCircle, EyeOff, Newspaper, 
 import * as api from "../api";
 import type { Recommendation, RecType } from "../api";
 import PageHeader from "../components/PageHeader";
+import ResetButton from "../components/ResetButton";
 import Spinner from "../components/Spinner";
 import TaskAssistant, { AssistantFab } from "./TaskAssistant";
 import type { AssistantSeed } from "./TaskAssistant";
@@ -142,7 +143,7 @@ export default function RecEnginePage() {
       <PageHeader
         title={label("engine")}
         subtitle={`${client ? `${client.name} · ` : ""}רק המלצות שאושרו בלשונית "${label("structure")}", מפורטות ומחולקות למחלקות`}
-        actions={<button className={`btn-secondary ${byRec ? "bg-brand-50 text-brand-700 border-brand-200" : ""}`} onClick={() => setByRec((g) => !g)}><Layers size={18} /> {byRec ? "תצוגה לפי מחלקה" : "קבץ לפי המלצה"}</button>}
+        actions={<><ResetButton cid={cid} scope="tasks" /><button className={`btn-secondary ${byRec ? "bg-brand-50 text-brand-700 border-brand-200" : ""}`} onClick={() => setByRec((g) => !g)}><Layers size={18} /> {byRec ? "תצוגה לפי מחלקה" : "קבץ לפי המלצה"}</button></>}
       />
       {isLoading ? <Spinner /> : all.length === 0 ? (
         <div className="card text-center py-12 text-slate-500">
