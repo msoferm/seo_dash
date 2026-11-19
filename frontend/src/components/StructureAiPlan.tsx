@@ -313,6 +313,20 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
     await runAll(true);
   };
 
+  // Service pages added after stage 2 ran (e.g. the home page): analysed alone, without a new full analysis.
+  const missingSvc = analysis?.map && svc ? serviceList(client, pageOptions).filter((p) => !svc.pages.some((x) => normU(x.url) === normU(p.url))) : [];
+  const svcLabel = (u: string) => (decodePath(u).replace(/^https?:\/\/[^/]+/, "") || "/") === "/" ? "עמוד הבית" : decodePath(u);
+  const analyseMissingSvc = async () => {
+    setErr(null); setOkMsg(null);
+    try {
+      const v = await runServiceStage(svc);
+      await refresh(); setTab("service");
+      const bad = v.pages.filter((p) => p.error && missingSvc.some((m) => normU(m.url) === normU(p.url)));
+      if (bad.length) setErr(`הניתוח של ${bad.map((p) => svcLabel(p.url)).join(", ")} נכשל: ${bad[0].error}. אפשר לנסות שוב.`);
+      else setToast(`${missingSvc.map((p) => svcLabel(p.url)).join(", ")} נותח ונוסף לבחירת המילים. בדוק את הבחירות שלו ולחץ "המשך להשלמת הסריקה".`);
+    } catch (e) { setErr((e as Error).message); }
+    finally { setProg(null); }
+  };
   const hubsCount = analysis?.hierarchy?.hubs?.length || 0;
   const recsUnits = new Set([...allRecs.map((r) => r.key.split("-")[0]), ...(analysis?.debug?.done_units || [])]);
   const isDone = (u: string) => recsUnits.has(u) || (u.includes(".") && recsUnits.has(u.split(".")[0]));
@@ -361,6 +375,16 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
               <Lightbulb size={15} className="shrink-0" />
               <span>הניתוח מחכה לך: קבע אילו מילות מפתח יתחרו על עמודי השירות הראשיים, ואז לחץ "המשך להשלמת הסריקה".</span>
               {activeTab !== "service" && <button className="btn-secondary text-xs py-1 px-2 mr-auto" onClick={() => setTab("service")}>לבחירת המילים</button>}
+            </div>
+          )}
+          {!prog && missingSvc.length > 0 && (
+            <div className="mt-3 text-sm text-violet-900 bg-violet-50 border border-violet-300 rounded-lg px-3 py-2 flex items-center gap-2 flex-wrap">
+              <Star size={15} className="shrink-0" />
+              <span className="flex-1 min-w-[240px]">
+                {missingSvc.length === 1 ? "עמוד שירות ראשי שנוסף אחרי הניתוח ועוד לא נותח" : `${missingSvc.length} עמודי שירות ראשיים שנוספו אחרי הניתוח ועוד לא נותחו`}: <b>{missingSvc.map((p) => svcLabel(p.url)).join(", ")}</b>.
+                {" "}הניתוח יבדוק רק אותו (בלי סריקה מלאה) ויוסיף אותו לבחירת מילות עמודי השירות. הבחירות שכבר עשית נשמרות{analysis?.hierarchy ? '. אחרי שתאשר את המילים שלו, "המשך להשלמת הסריקה" יבנה מחדש את מפת האתר ואת ההמלצות הפתוחות כדי שהעמוד ייכנס לניתוח הגדול (החלטות שאושרו נשמרות)' : ""}.
+              </span>
+              <button className="btn-primary text-xs py-1 px-2.5" onClick={analyseMissingSvc}><ScanSearch size={14} /> נתח רק {missingSvc.length === 1 ? "אותו" : "אותם"}</button>
             </div>
           )}
           {!err && !prog && incomplete && analysis?.hierarchy && (
