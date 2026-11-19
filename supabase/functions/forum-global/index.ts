@@ -16,6 +16,7 @@
  * POST { action: "learn", url, username } | { action: "learn", question, reply }
  *                                         → turns one real reply of the team into an insight for the scanner. Nothing is
  *                                           saved: the text comes back for the team to edit and save as a scan note.
+ * rev: 2026-11-19b (replies are based on the full text of the client's most relevant pages; "learn" takes the link that was placed)
  * rev: 2026-11-19a (action "learn")
  * rev: 2026-11-18a
  */
@@ -61,7 +62,25 @@ async function pool<T, R>(items: T[], size: number, fn: (x: T) => Promise<R>): P
 const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T> =>
   Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Error("timeout")), Math.max(1000, ms)))]);
 
-interface ClientCtx { id: number; name: string; host: string; home: string; brief: string; full: string; prefs: string }
+interface ClientCtx { id: number; name: string; host: string; home: string; brief: string; full: string; prefs: string; pages: { url: string; label: string }[] }
+
+/** Words of a Hebrew text for a rough topic match: short words dropped, a leading one-letter prefix (ה/ב/ל/מ/ו/ש/כ) ignored. */
+function topicWords(t: string): Set<string> {
+  const out = new Set<string>();
+  for (const w of String(t || "").toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/)) {
+    if (w.length < 3) continue;
+    out.add(w);
+    if (w.length >= 4 && /^[הבלמושכ]/.test(w)) out.add(w.slice(1));
+    if (w.length >= 5 && /^[הבלמושכ]{2}/.test(w)) out.add(w.slice(2));
+  }
+  return out;
+}
+/** The client's pages whose title is closest to what the threads are about — the ones worth reading in full. */
+function closestPages(pages: { url: string; label: string }[], text: string, max: number): string[] {
+  const want = topicWords(text);
+  return pages.map((p) => { let n = 0; for (const w of topicWords(p.label)) if (want.has(w)) n++; return { url: p.url, n }; })
+    .filter((p) => p.n > 0).sort((a, b) => b.n - a.n).slice(0, max).map((p) => p.url);
+}
 
 /** Every client with what its site has content about — the "bank" the threads are matched against. */
 async function loadClients(sb: any): Promise<ClientCtx[]> {
@@ -92,7 +111,8 @@ async function loadClients(sb: any): Promise<ClientCtx[]> {
           return `- ${safeDecode(p.url)}\n  כותרת: ${p.h1 || p.title}${desc ? `\n  תקציר: ${desc}` : ""}`;
         }).join("\n")
       : `האתר לא נסרק — קשר לעמוד הבית (${home || c.domain}). אל תמציא כתובות.`);
-    out.push({ id: c.id, name: c.name, host: hostOf(c.domain || ""), home, brief, full, prefs: (c.forum_prefs || "").toString().trim() });
+    out.push({ id: c.id, name: c.name, host: hostOf(c.domain || ""), home, brief, full, prefs: (c.forum_prefs || "").toString().trim(),
+      pages: pages.map((p) => ({ url: p.url, label: `${p.h1 || ""} ${p.title || ""}` })) });
   }
   return out;
 }
@@ -229,6 +249,7 @@ async function scanSub(sb: any, run: any, sub: any, folder: any): Promise<number
     const system =
       "אתה מומחה SEO ותוכן. לכל דיון שסופק, כתוב תגובה אמיתית ומועילה שעונה על שאלת הגולש ונותנת ערך בפני עצמה, ומשלבת באופן טבעי קישור אחד לעמוד המתאים ביותר באתר של הלקוח. " +
       "התגובה צריכה להישמע אנושית, לא שיווקית ולא ספאם. אל תמציא עובדות על העסק ואל תמציא כתובות — השתמש רק בכתובות מהרשימה. " +
+      "כשמצורף למטה 'הטקסט המלא של עמודים רלוונטיים' — בסס את התגובה על מה שכתוב בהם: תן לגולש חלק אמיתי מהתשובה מתוך הטקסט של העמוד שאליו אתה מקשר (עיקרון, נתון, שלב ראשון או דוגמה), במילים שלך ולא בהעתקה, והשאר את ההמשך והפירוט לעמוד עצמו — כך שלגולש יש סיבה אמיתית ללחוץ. אל תכתוב שהעמוד מכיל משהו שלא מופיע בטקסט שלו, ואל תוסיף מידע מקצועי שסותר אותו. " +
       'אם אחרי קריאת השאלה המלאה מתברר שהתוכן של הלקוח לא באמת עוזר — סמן "relevant":false ואל תכתוב תגובה. ' +
       'החזר אך ורק JSON: {"leads":[{"n":<מספר הדיון>,"relevant":true,"question":"תקציר השאלה","suggested_reply":"טקסט התגובה כולל הקישור","target_url":"<כתובת העמוד באתר הלקוח>","score":<0-100>}]}. ' +
       "כתוב בעברית (למעט כתובות). התחל ישירות ב-{." +
@@ -236,11 +257,25 @@ async function scanSub(sb: any, run: any, sub: any, folder: any): Promise<number
       (job.client.prefs ? `\n\nהנחיות הצוות ללקוח הזה: ${job.client.prefs}` : "");
     const block = job.items.map((p, i) =>
       `--- דיון ${i} ---\nכותרת: ${p.t.title}\nלמה נבחר: ${p.why || "—"}\nתוכן השאלה: ${question.get(p.t.key) || "(לא נמשך תוכן — השתמש בכותרת)"}`).join("\n\n");
+    // The full text of the client's pages closest to these threads (from the site scan), so the reply can give a
+    // real part of the answer that the linked page continues. Without a scanned text the reply relies on titles only.
+    let pageTexts = "";
+    try {
+      const near = closestPages(job.client.pages, job.items.map((p) => `${p.t.title} ${p.why} ${(question.get(p.t.key) || "").slice(0, 600)}`).join(" "), 4);
+      if (near.length) {
+        const { data: txt } = await sb.from("pages").select("url, content_text, text_scanned_at").eq("client_id", job.client.id).in("url", near);
+        const withText = ((txt || []) as any[]).filter((p) => p.content_text);
+        if (withText.length) {
+          pageTexts = "\n\nהטקסט המלא של עמודים רלוונטיים באתר הלקוח (מסריקת האתר):\n" +
+            withText.map((p) => `--- ${safeDecode(p.url)}${p.text_scanned_at ? ` (נסרק ב-${String(p.text_scanned_at).slice(0, 10)})` : ""} ---\n${String(p.content_text).replace(/\s+/g, " ").slice(0, 3500)}`).join("\n\n");
+        }
+      }
+    } catch (_e) { /* the reply is still drafted from the page list */ }
     let list: any[] = [];
     try {
       const resp = await withTimeout(callClaude({
         model: DEFAULT_MODEL, max_tokens: 5000, system,
-        messages: [{ role: "user", content: `${job.client.full}\n\nתת-פורום: ${sub.name} (${folder.name})\n\nדיונים לטיפול:\n${block}` }],
+        messages: [{ role: "user", content: `${job.client.full}${pageTexts}\n\nתת-פורום: ${sub.name} (${folder.name})\n\nדיונים לטיפול:\n${block}` }],
       }), left() - 8000);
       const parsed = extractJson(textOf(resp));
       list = Array.isArray(parsed) ? parsed : (parsed?.leads || []);
@@ -328,6 +363,8 @@ Deno.serve(async (req) => {
       let question = String(body.question || "").trim();
       let reply = String(body.reply || "").trim();
       let source = "";
+      const placed = String(body.link || "").trim();
+      if (placed && !/^https?:\/\//i.test(placed)) return errorResponse("הקישור לאתר הלקוח חייב להתחיל ב-http:// או https://", 400);
       if (url) {
         if (!/^https?:\/\//i.test(url)) return errorResponse("הקישור חייב להתחיל ב-http:// או https://", 400);
         if (!username) return errorResponse("חסר שם המשתמש שלך בפורום, כדי לזהות איזו הודעה היא שלך", 400);
@@ -358,13 +395,24 @@ Deno.serve(async (req) => {
         question = String(j.question || "").trim(); reply = String(j.reply || "").trim(); source = url;
       }
       if (!question || !reply) return errorResponse("חסרה שאלת המשתמש או התשובה שלך", 400);
+      // The client page the link points to, as the system knows it (title + text from the site scan).
+      let placedInfo = "";
+      if (placed) {
+        const key = (u: string) => safeDecode(u).replace(/^https?:\/\/(www\.)?/i, "").replace(/[#?].*$/, "").replace(/\/+$/, "").toLowerCase();
+        const host = key(placed).split("/")[0];
+        const { data: pg } = await sb.from("pages").select("url, title, h1, content_text").ilike("url", `%${host}%`).limit(600);
+        const hit = ((pg || []) as any[]).find((p) => key(p.url) === key(placed));
+        placedInfo = `הקישור ששילבנו בתשובה: ${safeDecode(placed)}\n` +
+          (hit ? `העמוד הזה באתר הלקוח: "${hit.h1 || hit.title || ""}"${hit.content_text ? `\nתחילת הטקסט שלו: ${String(hit.content_text).replace(/\s+/g, " ").slice(0, 1500)}` : ""}\n\n` : "(העמוד הזה לא נמצא בסריקת האתר שבמערכת.)\n\n");
+      }
       const { data: cl } = await sb.from("clients").select("name, domain").order("name");
       const clientsLine = ((cl || []) as any[]).filter((c) => c.domain).map((c) => `${c.name} (${String(c.domain).replace(/^sc-domain:/, "")})`).join(", ");
       const ask2 =
         "אתה כותב הנחיה לסורק פורומים אוטומטי (מודל שפה) שמחפש בפורומים דיונים שבהם הצוות שלנו יכול לענות תשובה מועילה ולשלב בה קישור טבעי לאתר של לקוח. " +
         "לפניך דוגמה אמיתית: שאלה של גולש בפורום, והתשובה שאיש הצוות שלנו כתב לו. הסק ממנה מה צריך ללמוד, וכתוב את זה כהנחיה שהסורק יקרא לפני הסריקה הבאה — גם בשלב איתור הדיונים וגם בשלב ניסוח התגובה.\n\n" +
         (clientsLine ? `הלקוחות שלנו (כדי לזהות לאיזה אתר קישרנו): ${clientsLine}\n\n` : "") +
-        `שאלת הגולש:\n${question.slice(0, 4000)}\n\nהתשובה שלנו:\n${reply.slice(0, 5000)}\n\n` +
+        `שאלת הגולש:\n${question.slice(0, 4000)}\n\nהתשובה שלנו:\n${reply.slice(0, 5000)}\n\n` + placedInfo +
+        (placed ? "התייחס במפורש לקישור: למה דווקא העמוד הזה התאים לשאלה, ואיזה חלק מהתשובה ניתן בתגובה עצמה ואיזה נשאר לעמוד. " : "") +
         "כתוב בעברית פשוטה וברורה, עד 220 מילים, בפנייה ישירה לסורק (\"חפש…\", \"כשאתה מנסח…\"), במבנה הזה בדיוק (כותרת כל חלק בשורה משלה):\n" +
         "מה היה כאן: משפט עד שניים — מה הגולש שאל, ומה ענינו (כולל לאיזה עמוד קישרנו, אם קישרנו).\n" +
         "מה אפשר ללמוד מזה: 2–4 נקודות — איזה סוג שאלות ודיונים כדאי לאתר (נושא, ניסוח, שלב שבו הגולש נמצא, סימנים בכותרת או בתוכן), ולמה התשובה והקישור התאימו כאן.\n" +
@@ -373,7 +421,7 @@ Deno.serve(async (req) => {
       const r2 = await callClaude({ model: DEFAULT_MODEL, max_tokens: 1500, messages: [{ role: "user", content: ask2 }] });
       const insight = textOf(r2).trim();
       if (!insight) return errorResponse("המערכת לא החזירה תובנה. נסה שוב.", 502);
-      return jsonResponse({ insight, question, reply, source });
+      return jsonResponse({ insight, question, reply, source, link: placed });
     }
 
     if (action === "discover") {

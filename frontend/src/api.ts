@@ -791,7 +791,7 @@ export async function addForumScanNote(body: string): Promise<void> {
 }
 /** Turns one real reply of the team into an insight for the scanner — from a link to the message (+ the team's
  *  user name in that forum) or from a pasted question and reply. Nothing is saved: the team edits the text and saves it. */
-export async function learnForumExample(p: { url: string; username: string } | { question: string; reply: string }): Promise<{ insight: string; question: string; reply: string; source: string }> {
+export async function learnForumExample(p: ({ url: string; username: string } | { question: string; reply: string }) & { link?: string }): Promise<{ insight: string; question: string; reply: string; source: string; link?: string }> {
   return await invokeFn("forum-global", { action: "learn", ...p });
 }
 export async function deleteForumScanNote(id: number): Promise<void> {

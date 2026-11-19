@@ -181,14 +181,16 @@ function ScanSettings() {
   const [username, setUsername] = useState(() => { try { return localStorage.getItem("forum-username") || ""; } catch { return ""; } });
   const [question, setQuestion] = useState("");
   const [reply, setReply] = useState("");
+  // The link to the client's site that was placed in the forum reply.
+  const [link, setLink] = useState("");
   // What the system understood from the example — editable, and saved only when the team says so.
   const [insight, setInsight] = useState<{ text: string; question: string; reply: string; source: string } | null>(null);
   const { data: notes, isLoading } = useQuery({ queryKey: ["forum-scan-notes"], queryFn: api.listForumScanNotes });
   const inv = () => qc.invalidateQueries({ queryKey: ["forum-scan-notes"] });
-  const add = useMutation({ mutationFn: (body: string) => api.addForumScanNote(body.trim()), onSuccess: () => { setText(""); setInsight(null); setUrl(""); setQuestion(""); setReply(""); return inv(); } });
+  const add = useMutation({ mutationFn: (body: string) => api.addForumScanNote(body.trim()), onSuccess: () => { setText(""); setInsight(null); setUrl(""); setQuestion(""); setReply(""); setLink(""); return inv(); } });
   const del = useMutation({ mutationFn: (id: number) => api.deleteForumScanNote(id), onSuccess: inv });
   const learn = useMutation({
-    mutationFn: () => api.learnForumExample(mode === "link" ? { url: url.trim(), username: username.trim() } : { question: question.trim(), reply: reply.trim() }),
+    mutationFn: () => api.learnForumExample({ ...(mode === "link" ? { url: url.trim(), username: username.trim() } : { question: question.trim(), reply: reply.trim() }), link: link.trim() || undefined }),
     onSuccess: (r) => {
       if (mode === "link") { try { localStorage.setItem("forum-username", username.trim()); } catch { /* remembering the name is only a convenience */ } }
       setInsight({ text: r.insight, question: r.question, reply: r.reply, source: r.source });
@@ -196,7 +198,8 @@ function ScanSettings() {
   });
   const pick = (m: NoteMode) => { setMode(m); setInsight(null); learn.reset(); add.reset(); };
   const canScan = mode === "link" ? !!url.trim() && !!username.trim() : !!question.trim() && !!reply.trim();
-  const insightBody = () => (insight ? `${insight.text.trim()}${insight.source ? `\n\nמקור הדוגמה: ${insight.source}` : ""}` : "");
+  const insightBody = () => (insight ? `${insight.text.trim()}${link.trim() ? `\n\nהקישור ששולב בתשובה: ${link.trim()}` : ""}${insight.source ? `\n${link.trim() ? "" : "\n"}מקור הדוגמה: ${insight.source}` : ""}` : "");
+  const textBody = () => `${text.trim()}${link.trim() ? `\n\nהקישור ששולב בתשובה: ${link.trim()}` : ""}`;
 
   return (
     <div className="mt-4 border-t border-slate-200 pt-4">
@@ -210,11 +213,16 @@ function ScanSettings() {
       </div>
       <p className="text-xs text-slate-500 mb-2">{NOTE_MODES.find((m) => m.k === mode)!.hint}</p>
 
+      <div className="mb-2">
+        <label className="block text-xs text-slate-500 mb-1">הקישור ששמת בפורום לאתר של הלקוח (לא חובה)</label>
+        <input className="input w-full" dir="ltr" placeholder="https://…" value={link} onChange={(e) => setLink(e.target.value)} />
+      </div>
+
       {mode === "text" && (
         <>
           <textarea className="input" rows={5} value={text} onChange={(e) => setText(e.target.value)} placeholder="לדוגמה: בפורום עיצוב הבית שאלו על עלות שיפוץ מטבח. עניתי עם טווח מחירים וקישרתי למאמר על כתב כמויות, כי הוא מסביר איך בונים את החישוב." />
           <div className="flex items-center gap-2 mt-2">
-            <button className="btn-primary text-sm py-1.5" disabled={!text.trim() || add.isPending} onClick={() => add.mutate(text)}>
+            <button className="btn-primary text-sm py-1.5" disabled={!text.trim() || add.isPending} onClick={() => add.mutate(textBody())}>
               {add.isPending ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />} שמור
             </button>
             {add.isError && <span className="text-sm text-rose-600">{errMsg(add.error)}</span>}
