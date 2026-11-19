@@ -587,6 +587,38 @@ export default function StructureKeywordsPage() {
       )}
 
       {/* One AI tool: combined analysis (site map + recommendations) and chat, in sync. Page paths in AI text link to the page by title. */}
+      {/* The period every number on this tab is taken from — at the top, because the analysis below depends on it */}
+      <div className="card mb-4">
+        <div className="font-semibold text-sm text-slate-800 mb-2">תקופת הנתונים מסרצ׳ קונסול</div>
+        <p className="text-xs text-slate-500 mb-2">כל המספרים בלשונית (חשיפות, מיקומים, איזה עמוד מדורג על כל מילה) והניתוח הכולל מתבססים על התאריכים האלה. סרצ׳ קונסול שומר עד 16 חודשים אחורה.</p>
+        <div className="flex flex-wrap items-end gap-3">
+          <div>
+            <label className="block text-xs text-slate-500 mb-1">מתאריך</label>
+            <input type="date" className="input" value={from} max={to} onChange={(e) => setFrom(e.target.value)} />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-500 mb-1">עד תאריך</label>
+            <input type="date" className="input" value={to} min={from} onChange={(e) => setTo(e.target.value)} />
+          </div>
+          <div className="flex items-center gap-1 flex-wrap pb-1">
+            <span className="text-xs text-slate-500">או:</span>
+            {[[3, "3 חודשים"], [6, "6 חודשים"], [12, "12 חודשים"], [16, "16 חודשים"]].map(([m, label]) => (
+              <button key={m} className="text-xs px-2 py-1 rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-50"
+                onClick={() => { const d = new Date(); const t = fmt(d); d.setMonth(d.getMonth() - (m as number)); setFrom(fmt(d)); setTo(t); }}>{label}</button>
+            ))}
+          </div>
+          <button className="btn-secondary" onClick={() => refreshAll()} disabled={isFetching || forcing} title="מושך עכשיו מסרצ׳ קונסול את הנתונים המלאים של התאריכים האלה">
+            {isFetching || forcing ? <Loader2 size={16} className="animate-spin" /> : <Search size={16} />} רענן נתונים
+          </button>
+        </div>
+        <div className="text-xs mt-2">
+          {gscRange.isLoading || forcing ? <span className="text-slate-500">מושך את הנתונים המלאים מסרצ׳ קונסול לתאריכים האלה…</span>
+            : gscRange.isError ? <span className="text-amber-700">לא הצלחתי למשוך את הנתונים המלאים מסרצ׳ קונסול ({(gscRange.error as Error).message.slice(0, 140)}). מוצגים הנתונים היומיים שנשמרו במערכת, והם חלקיים: חשיפות ומיקומים לפי עמוד עשויים להיות שונים ממה שמופיע בסרצ׳ קונסול.</span>
+            : gscRange.data?.fetched_at ? <span className="text-emerald-700">נתונים מלאים מסרצ׳ קונסול לתאריכים האלה ({gscRange.data.rows.toLocaleString("he-IL")} צירופי מילה ועמוד), נמשכו ב-{new Date(gscRange.data.fetched_at).toLocaleString("he-IL", { dateStyle: "short", timeStyle: "short" })}.</span>
+            : <span className="text-amber-700">סרצ׳ קונסול לא החזיר נתונים לתאריכים האלה. מוצגים הנתונים היומיים שנשמרו במערכת, והם חלקיים.</span>}
+        </div>
+      </div>
+
       {/* Step before the full analysis: keep low-impression / irrelevant keywords out of it */}
       <KeywordClassifier cid={cid} keywords={classifyInput} />
 
@@ -624,25 +656,6 @@ export default function StructureKeywordsPage() {
           הגדר לכל ביטוי את <b>עמוד היעד</b>, והוסף <b>הערה למערכת</b> — והלשוניות האחרות (תכנית עבודה, הצעות שיפור תוכן) יסתנכרנו אליו.
           ברגע שהגדרת עמוד יעד לביטוי, הוא עובר לתיקיית <b>"הוגדר עמוד"</b> למטה, וכאן נשארים רק הביטויים שעוד ממתינים להגדרה.
         </p>
-        <div className="flex flex-wrap items-end gap-3">
-          <div>
-            <label className="block text-xs text-slate-500 mb-1">מתאריך</label>
-            <input type="date" className="input" value={from} max={to} onChange={(e) => setFrom(e.target.value)} />
-          </div>
-          <div>
-            <label className="block text-xs text-slate-500 mb-1">עד תאריך</label>
-            <input type="date" className="input" value={to} min={from} onChange={(e) => setTo(e.target.value)} />
-          </div>
-          <button className="btn-secondary" onClick={() => refreshAll()} disabled={isFetching || forcing} title="מושך עכשיו מסרצ׳ קונסול את הנתונים המלאים של התאריכים האלה">
-            {isFetching || forcing ? <Loader2 size={16} className="animate-spin" /> : <Search size={16} />} רענן נתונים
-          </button>
-        </div>
-        <div className="text-xs mt-2">
-          {gscRange.isLoading || forcing ? <span className="text-slate-500">מושך את הנתונים המלאים מסרצ׳ קונסול לתאריכים האלה…</span>
-            : gscRange.isError ? <span className="text-amber-700">לא הצלחתי למשוך את הנתונים המלאים מסרצ׳ קונסול ({(gscRange.error as Error).message.slice(0, 140)}). מוצגים הנתונים היומיים שנשמרו במערכת, והם חלקיים: חשיפות ומיקומים לפי עמוד עשויים להיות שונים ממה שמופיע בסרצ׳ קונסול.</span>
-            : gscRange.data?.fetched_at ? <span className="text-emerald-700">נתונים מלאים מסרצ׳ קונסול לתאריכים האלה ({gscRange.data.rows.toLocaleString("he-IL")} צירופי מילה ועמוד), נמשכו ב-{new Date(gscRange.data.fetched_at).toLocaleString("he-IL", { dateStyle: "short", timeStyle: "short" })}.</span>
-            : <span className="text-amber-700">סרצ׳ קונסול לא החזיר נתונים לתאריכים האלה. מוצגים הנתונים היומיים שנשמרו במערכת, והם חלקיים.</span>}
-        </div>
       </div>
 
       {isLoading ? (
