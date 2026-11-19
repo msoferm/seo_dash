@@ -152,6 +152,23 @@ export default function StructureKeywordsPage() {
   const { data: client } = useQuery({ queryKey: ["client", cid], queryFn: () => api.getClient(cid), enabled: !!cid });
   // Every keyword: no impressions floor (it used to hide keywords under 10 impressions).
   const { data: rows, isLoading, refetch, isFetching } = useQuery({ queryKey: ["kw-map", cid, from, to], queryFn: () => api.getKeywordPageMap(cid, from, to, 1), enabled: !!cid });
+  // The full Search Console data for exactly these dates (the per-day detail the system keeps is missing many rows).
+  // Fetched when the tab opens and at most once every 12 hours; the keyword table reloads when it arrives.
+  const gscRange = useQuery({
+    queryKey: ["gsc-range", cid, from, to], enabled: !!cid && !!from && !!to, retry: false, staleTime: 10 * 60000,
+    queryFn: async () => {
+      const r = await api.ensureGscRange(cid, from, to);
+      if (r.fetched) await qc.invalidateQueries({ queryKey: ["kw-map", cid, from, to] });
+      return r;
+    },
+  });
+  const [forcing, setForcing] = useState(false);
+  const refreshAll = async () => {
+    setForcing(true);
+    try { await api.ensureGscRange(cid, from, to, true); await qc.invalidateQueries({ queryKey: ["gsc-range", cid, from, to] }); } catch { /* shown through gscRange on the next load */ }
+    finally { setForcing(false); }
+    await refetch();
+  };
   const { data: targets } = useQuery({ queryKey: ["kw-targets", cid], queryFn: () => api.listKeywordTargets(cid), enabled: !!cid });
   // Keywords from every uploaded file (also ones with no page data), removed keywords, and "new" tracking.
   const { data: fileKws } = useQuery({ queryKey: ["uploaded-kws", cid], queryFn: () => api.getUploadedKeywords(cid), enabled: !!cid });
@@ -616,9 +633,15 @@ export default function StructureKeywordsPage() {
             <label className="block text-xs text-slate-500 mb-1">עד תאריך</label>
             <input type="date" className="input" value={to} min={from} onChange={(e) => setTo(e.target.value)} />
           </div>
-          <button className="btn-secondary" onClick={() => refetch()} disabled={isFetching}>
-            {isFetching ? <Loader2 size={16} className="animate-spin" /> : <Search size={16} />} רענן נתונים
+          <button className="btn-secondary" onClick={() => refreshAll()} disabled={isFetching || forcing} title="מושך עכשיו מסרצ׳ קונסול את הנתונים המלאים של התאריכים האלה">
+            {isFetching || forcing ? <Loader2 size={16} className="animate-spin" /> : <Search size={16} />} רענן נתונים
           </button>
+        </div>
+        <div className="text-xs mt-2">
+          {gscRange.isLoading || forcing ? <span className="text-slate-500">מושך את הנתונים המלאים מסרצ׳ קונסול לתאריכים האלה…</span>
+            : gscRange.isError ? <span className="text-amber-700">לא הצלחתי למשוך את הנתונים המלאים מסרצ׳ קונסול ({(gscRange.error as Error).message.slice(0, 140)}). מוצגים הנתונים היומיים שנשמרו במערכת, והם חלקיים: חשיפות ומיקומים לפי עמוד עשויים להיות שונים ממה שמופיע בסרצ׳ קונסול.</span>
+            : gscRange.data?.fetched_at ? <span className="text-emerald-700">נתונים מלאים מסרצ׳ קונסול לתאריכים האלה ({gscRange.data.rows.toLocaleString("he-IL")} צירופי מילה ועמוד), נמשכו ב-{new Date(gscRange.data.fetched_at).toLocaleString("he-IL", { dateStyle: "short", timeStyle: "short" })}.</span>
+            : <span className="text-amber-700">סרצ׳ קונסול לא החזיר נתונים לתאריכים האלה. מוצגים הנתונים היומיים שנשמרו במערכת, והם חלקיים.</span>}
         </div>
       </div>
 

@@ -208,6 +208,14 @@ export default function StructureAdvisor({ cid, from, to, decisions, selection, 
     try {
       if (!client) throw new Error("נתוני הלקוח עוד נטענים, נסה שוב בעוד רגע");
       let a: StructureAnalysis | null = resume ? await api.getStructureAnalysis(cid) : null;
+      // A new analysis starts from the full Search Console data of these dates (see api.ensureGscRange).
+      if (!resume) {
+        setProg({ label: "מושך את הנתונים המלאים מסרצ׳ קונסול לתאריכים שנבחרו" });
+        try { const g = await api.ensureGscRange(cid, from, to); if (g.fetched) await qc.invalidateQueries({ queryKey: ["kw-map", cid, from, to] }); }
+        catch (e) { if (!confirm(`לא הצלחתי למשוך את הנתונים המלאים מסרצ׳ קונסול (${(e as Error).message.slice(0, 160)}).
+
+להמשיך בניתוח עם הנתונים היומיים שנשמרו במערכת? הם חלקיים, ומיקומים וחשיפות לפי עמוד עשויים להיות לא מדויקים.`)) { setProg(null); return; } }
+      }
       if (!a?.map) {
         setProg({ label: "שלב 1 מתוך 5: ממפה את כל מילות המפתח לקבוצות כוונה (כדקה)" });
         await api.runStructureStage(cid, from, to, "map"); await refresh();
@@ -494,6 +502,8 @@ const MODE_UI: Record<ServiceKwMode, { rec: string; badge: string }> = {
   mention: { rec: "מומלץ: אזכור וקישור", badge: "bg-sky-100 text-sky-800" },
   none: { rec: "מומלץ: לא לשייך", badge: "bg-slate-100 text-slate-600" },
 };
+/** A page position measured on fewer impressions than this is noise, not a ranking. */
+const LOW_SAMPLE = 10;
 /** More different topics than this linked out of one service page is too many outgoing links. */
 const MAX_MENTION_TOPICS = 4;
 
@@ -622,7 +632,14 @@ function ServiceKwPanel({ cid, value, allKeywords, kwStats, busy, rebuilt, onCon
                         <tr key={it.keyword} className={`border-t border-slate-100 align-top ${st === "assign" ? "bg-emerald-50/60" : st === "mention" ? "bg-sky-50/70" : ""}`}>
                           <td className="px-2 py-1.5 font-medium">{it.keyword}{it.source === "suggested" && <span className="badge bg-violet-100 text-violet-800 mr-1" title="העמוד עוד לא מדורג עליה. המערכת הציעה אותה כמילת שירות של העמוד">הצעה חדשה</span>}{it.source === "manual" && <span className="badge bg-slate-100 text-slate-600 mr-1">נוספה ידנית</span>}</td>
                           <td className="px-2 py-1.5 tabular-nums">{it.impressions.toLocaleString("he-IL")}</td>
-                          <td className={`px-2 py-1.5 tabular-nums ${it.position == null ? "text-slate-400" : it.position <= 10 ? "text-emerald-700 font-medium" : it.position <= 20 ? "text-amber-700" : "text-slate-600"}`}>{it.position != null ? it.position.toFixed(1) : "לא מדורג"}</td>
+                          <td className={`px-2 py-1.5 tabular-nums ${it.position == null ? "text-slate-400" : it.page_impressions > 0 && it.page_impressions < LOW_SAMPLE ? "text-slate-500" : it.position <= 10 ? "text-emerald-700 font-medium" : it.position <= 20 ? "text-amber-700" : "text-slate-600"}`}>
+                            {it.position != null ? it.position.toFixed(1) : "לא מדורג"}
+                            {it.position != null && it.page_impressions > 0 && (
+                              <div className="text-[11px] font-normal text-slate-500" title="כמה פעמים עמוד השירות עצמו הופיע בגוגל על המילה בתקופה. מיקום שמבוסס על מעט הופעות אינו אמין.">
+                                {it.page_impressions.toLocaleString("he-IL")} חשיפות לעמוד{it.page_impressions < LOW_SAMPLE ? " · מדגם קטן, לא אמין" : ""}
+                              </div>
+                            )}
+                          </td>
                           <td className="px-2 py-1.5">
                             {!it.best_page ? <span className="text-slate-400">אף עמוד</span>
                               : otherBest ? <span><PageA url={it.best_page} />{it.best_position != null && <span className="text-slate-500"> · מיקום {it.best_position.toFixed(1)}</span>}</span>
@@ -630,6 +647,12 @@ function ServiceKwPanel({ cid, value, allKeywords, kwStats, busy, rebuilt, onCon
                           </td>
                           <td className="px-2 py-1.5 max-w-md">
                             <span className={`badge ${MODE_UI[recMode].badge}`}>{MODE_UI[recMode].rec}</span>
+                            {it.unsure && (
+                              <a className="badge bg-amber-100 text-amber-800 mr-1 hover:underline" target="_blank" rel="noreferrer" href={`https://www.google.com/search?hl=he&gl=il&q=${encodeURIComponent(it.keyword)}`}
+                                title="המערכת לא רואה את תוצאות גוגל. לחיצה פותחת את החיפוש בגוגל: אם בעמוד הראשון מופיעים בעיקר עמודי שירות של חברות, הכוונה היא שירות; אם בעיקר מדריכים ומאמרים, הכוונה היא מידע.">
+                                לא חד-משמעי · בדוק בגוגל
+                              </a>
+                            )}
                             {it.reason && <div className="text-slate-700 mt-1 leading-relaxed">{it.reason}</div>}
                             {it.group && (
                               <div className="text-[11px] text-slate-500 mt-0.5">

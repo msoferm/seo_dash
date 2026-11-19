@@ -789,6 +789,11 @@ export async function addForumScanNote(body: string): Promise<void> {
   const { error } = await supabase.from("forum_scan_notes").insert({ body });
   if (error) throw error;
 }
+/** Turns one real reply of the team into an insight for the scanner — from a link to the message (+ the team's
+ *  user name in that forum) or from a pasted question and reply. Nothing is saved: the team edits the text and saves it. */
+export async function learnForumExample(p: { url: string; username: string } | { question: string; reply: string }): Promise<{ insight: string; question: string; reply: string; source: string }> {
+  return await invokeFn("forum-global", { action: "learn", ...p });
+}
 export async function deleteForumScanNote(id: number): Promise<void> {
   const { error } = await supabase.from("forum_scan_notes").delete().eq("id", id);
   if (error) throw error;
@@ -1058,10 +1063,24 @@ export async function getPageStats(clientId: number, from: string, to: string): 
 export interface KeywordTarget { id: number; keyword: string; page_url: string | null; is_primary: boolean; intent: string; status: string; notes: string | null }
 export interface KwPageRow { page: string; term: string; clicks: number; impressions: number; ctr: number; position: number }
 
+/** The full keyword × page data of exactly this range, straight from Search Console (the per-day detail the system
+ *  keeps is missing many rows). Fetched at most once every 12 hours per range; `force` fetches now. */
+export async function ensureGscRange(clientId: number, from: string, to: string, force = false): Promise<{ fetched: boolean; fetched_at: string | null; rows: number }> {
+  const { data } = await supabase.from("gsc_range_fetches").select("fetched_at, row_count").eq("client_id", clientId).eq("date_from", from).eq("date_to", to).maybeSingle();
+  if (data && !force && Date.now() - new Date(data.fetched_at).getTime() < 12 * 3600000) return { fetched: false, fetched_at: data.fetched_at, rows: data.row_count };
+  const r = await invokeFn("gsc-sync", { client_id: clientId, from, to, mode: "range" });
+  return r.stored ? { fetched: true, fetched_at: new Date().toISOString(), rows: r.rows } : { fetched: false, fetched_at: data?.fetched_at ?? null, rows: data?.row_count ?? 0 };
+}
 /** GSC page↔query map (which keyword ranks on which page) for the full-picture view. */
 export async function getKeywordPageMap(clientId: number, from: string, to: string, minImpr = 10): Promise<KwPageRow[]> {
-  const { data, error } = await supabase.rpc("gsc_page_query_map", { p_client_id: clientId, p_from: from, p_to: to, p_min_impr: minImpr });
-  if (error) throw error;
+  // Read in pages: one request returns at most 1,000 rows, and a site can have more keyword × page pairs than that.
+  const data: any[] = [];
+  for (let off = 0; off < 5000; off += 1000) {
+    const { data: part, error } = await supabase.rpc("gsc_page_query_map", { p_client_id: clientId, p_from: from, p_to: to, p_min_impr: minImpr }).range(off, off + 999);
+    if (error) throw error;
+    data.push(...(part || []));
+    if (!part || part.length < 1000) break;
+  }
   return (data || []).map((r: any) => ({ page: r.page, term: r.term, clicks: Number(r.clicks || 0), impressions: Number(r.impressions || 0), ctr: Number(r.ctr || 0), position: Number(r.position || 0) }));
 }
 /** Every keyword from every uploaded file (max across files). */
@@ -2119,6 +2138,8 @@ export interface ServiceKwItem {
   keep: boolean; reason: string; source: "ranking" | "target" | "suggested" | "manual";
   /** assign = competes on the service page · mention = the page only mentions it and links to its own page · none. Missing on older analyses (then: keep). */
   mode?: ServiceKwMode;
+  /** The intent could be either the service or information — the system cannot tell without seeing Google's results. */
+  unsure?: boolean;
   /** The keyword's intent group in the keyword map, for the explanation. */
   group?: string; group_size?: number; group_impressions?: number;
 }

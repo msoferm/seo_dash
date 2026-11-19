@@ -148,6 +148,25 @@ export async function gscQuery(
   return out;
 }
 
+/**
+ * Query × page for the whole range, with no per-day split. Split by day, Search Console leaves out a large part of
+ * the rows; this request returns what the Search Console screen shows for the same dates.
+ */
+export async function gscQueryPageRange(
+  accessToken: string, siteUrl: string, startDate: string, endDate: string, maxRows = 50000,
+): Promise<{ term: string; page: string; clicks: number; impressions: number; position: number }[]> {
+  const out: { term: string; page: string; clicks: number; impressions: number; position: number }[] = [];
+  const pageSize = 25000;
+  for (let startRow = 0; startRow < maxRows; startRow += pageSize) {
+    const rows = await gscSearchAnalytics(accessToken, siteUrl, {
+      startDate, endDate, dimensions: ["query", "page"], rowLimit: pageSize, startRow,
+    });
+    for (const row of rows) out.push({ term: row.keys[0], page: row.keys[1], clicks: row.clicks || 0, impressions: row.impressions || 0, position: row.position || 0 });
+    if (rows.length < pageSize) break;
+  }
+  return out;
+}
+
 export async function ga4Report(accessToken: string, propertyId: string, days: number): Promise<any> {
   const end = new Date();
   const start = new Date();

@@ -16,6 +16,7 @@
  * action "rec_details": internal links (from → to, anchor, quoted/new text), title+meta and heading outlines for one recommendation.
  * Service pages ("money pages": auto-detected from the URL + clients.key_pages corrections) are always parent
  * pages in the site map, and recommendations strengthen them — a service keyword is never moved to an article.
+ * rev: 2026-11-19a (service stage: small-sample positions flagged, service-vs-information ambiguity returned as `unsure`)
  * rev: 2026-11-18b (third state "mention": the service page only mentions the keyword and links to its owner page; internal-link rules; service-page role)
  * rev: 2026-11-18a (stage "service_kws": the team chooses which keywords compete on each main service page)
  * rev: 2026-11-17a
@@ -342,6 +343,7 @@ Deno.serve(async (req) => {
           SERVICE_ROLE + LINK_RULES +
           "זהירות (חובה): אל תמליץ למחוק עמוד, להפנות 301 או לשנות כתובת של עמוד שמדורג ומקבל חשיפות, בלי לכתוב במפורש את הסיכון ומה בודקים קודם; בספק — עדיף לחזק ולקשר מאשר למחוק. " +
           "לרשותך תמונת מצב מלאה של נתוני הלקוח (למטה). התבסס עליה ועל הכלים — אל תמציא מספרים, עמודים או מילים. " +
+          "מיקום של עמוד על מילה שמבוסס על פחות מ-10 חשיפות אינו אמין: אל תציג אותו כדירוג של העמוד ואל תבסס עליו המלצה. כשאתה מצטט מיקום, כתוב תמיד של איזה עמוד הוא. " +
           "למילים שלא מופיעות בתמונת המצב השתמש ב-search_keywords; לפרטים מלאים על עמוד (כולל ניתוח כוונה מלא) השתמש ב-get_page.\n" +
           "כללים לשיוך מילים לעמוד: מילים עם אותה כוונת משתמש (אותו צורך, אותו שלב במסע, אותה תשובה מצופה) — באותו עמוד; כוונה שונה (מידע מול רכישה, מוצר שונה, קהל שונה) — עמודים נפרדים. " +
           "רמז חזק לכוונה זהה: גוגל כבר מדרג את אותו עמוד על שתי המילים. קניבליזציה: כמה עמודים של האתר מתחרים על אותה מילה ומפצלים חשיפות/מיקום. " +
@@ -625,19 +627,19 @@ Deno.serve(async (req) => {
           const others = [...perPage.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([u, n]) => `${idOf(u)} ${decodePath(u)}${isService(u) ? " ★" : ""} (ח${n})`).join(", ");
           groupInfo.set(c.id, { name: String(c.name || ""), stage: String(c.stage || ""), intent: String(c.intent || ""), size: ks.length, impressions: ks.reduce((s, x) => s + x.impressions, 0), others });
         }
-        const item = (k: KwAgg, mode: string, reason: string, src: string) => {
+        const item = (k: KwAgg, mode: string, reason: string, src: string, unsure = false) => {
           const own = k.pages.find((r) => norm(r.page) === pk); const top = k.pages[0];
           const g = groupInfo.get(clusterOf.get(k.term)?.id);
           return {
             keyword: k.term, impressions: k.impressions, position: own ? own.position : null, page_impressions: own ? own.impressions : 0,
             best_page: top ? top.page : null, best_position: top ? top.position : (k.file?.position ?? null),
-            keep: mode === "assign", mode, reason: unId(reason).slice(0, 600), source: src,
+            keep: mode === "assign", mode, unsure, reason: unId(reason).slice(0, 600), source: src,
             group: g?.name || "", group_size: g?.size || 0, group_impressions: g?.impressions || 0,
           };
         };
         const line = (k: KwAgg, i: number) => {
           const own = k.pages.find((r) => norm(r.page) === pk); const top = k.pages[0]; const c = clusterOf.get(k.term);
-          return `${i}. ${k.term} | סה"כ ח${k.impressions} | בעמוד הזה: ${own ? `מ${own.position} ח${own.impressions}` : "לא מדורג (נקבע כיעד)"} | העמוד המוביל היום: ${top ? `${idOf(top.page)} מ${top.position}` : "—"}` +
+          return `${i}. ${k.term} | סה"כ ח${k.impressions} | בעמוד הזה: ${own ? `מ${own.position} ח${own.impressions}${own.impressions < 10 ? " (מדגם קטן — המיקום לא אמין)" : ""}` : "לא מדורג"} | העמוד המוביל היום: ${top ? `${idOf(top.page)} מ${top.position}` : "—"}` +
             `${k.pages.length > 1 ? ` | ${k.pages.length} עמודים מדורגים` : ""}${c ? ` | קבוצה: ${c.id}` : ""}`;
         };
         const usedGroups = [...new Set(list.map((k) => clusterOf.get(k.term)?.id).filter(Boolean))] as string[];
@@ -658,12 +660,15 @@ Deno.serve(async (req) => {
           "איך מכריעים — שלוש שאלות לכל מילה: (1) כוונה: האם מי שמחפש אותה יהיה מרוצה מעמוד שמוכר את השירות? " +
           "(2) קבוצה: כמה מילים וחשיפות יש בקבוצת הכוונה שלה, והאם כבר יש באתר עמוד אחר שמדורג עליה (ראה 'קבוצות הכוונה' למטה). קבוצה גדולה מצדיקה עמוד ייעודי; מילה בודדת עם מעט חשיפות עדיף לשלב בעמוד קיים. " +
           "(3) מיקום: מילה שעמוד השירות מדורג עליה במקומות 1–3 היא נכס — אל תוציא אותה ממנו אלא אם הכוונה שונה בבירור, וכתוב את הסיכון בנימוק. מיקום 8–20 עם כוונה שלא מתאימה מרמז שגוגל לא רואה בעמוד השירות תשובה טובה למילה. " +
+          "מיקום שמבוסס על פחות מ-10 חשיפות של העמוד (מסומן 'מדגם קטן') אינו מיקום אמיתי: אל תכתוב שהעמוד 'כבר מדורג' על המילה ואל תבסס עליו החלטה — התייחס לעמוד המוביל היום ולחשיפות שלו. כשאתה מצטט מיקום בנימוק, כתוב של איזה עמוד הוא. " +
+          "זהירות בקביעת כוונה: לפני שאתה קובע 'כוונת מידע', בדוק אם המילה מתארת פעולה שהעסק עצמו מבצע עבור לקוחות (למשל 'ניהול…', 'פיקוח…', 'הכנת…', 'בדיקת…'). מילה כזו יכולה להיות חיפוש של שירות גם כשמאמר מדורג עליה היום: מאמר שמדורג טוב לא מוכיח שהכוונה היא מידע — ייתכן שפשוט אין באתר עמוד שירות טוב לנושא. " +
+          "אין לך גישה לתוצאות החיפוש של גוגל, ולכן כששתי הכוונות אפשריות אל תכריע בביטחון: החזר sure=false, כתוב בנימוק ששתי הכוונות אפשריות ומה מטה לכל כיוון, ואם זה שירות שהעסק מציע בחר assign או mention (לא none). " +
           "היה עקבי: מילים מאותה קבוצת כוונה מקבלות בדרך כלל אותה החלטה.\n\n" +
           (groupLines.length ? `קבוצות הכוונה של המילים שברשימה:\n${groupLines.join("\n")}\n\n` : "") +
           (list.length ? `המילים לבדיקה (העמוד מדורג עליהן היום או שהן נקבעו לו כיעד):\n${list.map(line).join("\n")}\n\n` : "העמוד לא מדורג היום על אף מילה ואין לו מילות יעד.\n\n") +
           "לכל מילה ברשימה החזר mode (assign / mention / none) ונימוק (reason): משפט עד שניים, עד 30 מילים, במילים פשוטות, שמסביר את הבחירה — מה כוונת המחפש, מה אומרים המיקום והחשיפות, ואם המילה לא נשארת בעמוד השירות: לאן היא הולכת (נתיב של עמוד קיים, או 'עמוד חדש על…'). בלי קיצורים כמו ח/מ ובלי מזהים כמו P8 או C4 — כתוב נתיב עמוד ושם קבוצה. " +
           "בנוסף, ב-add: עד 8 מילים מתוך הנתונים שאינן ברשימה (העמוד עוד לא מדורג עליהן) אבל הן מילות שירות מובהקות של העמוד הזה שכדאי שיתחרה עליהן — בדיוק כפי שהן כתובות בנתונים.\n" +
-          'החזר JSON בלבד: {"items":[{"i":0,"mode":"assign","reason":"<נימוק>"}],"add":[{"keyword":"<מילה>","reason":"<נימוק>"}]}';
+          'החזר JSON בלבד: {"items":[{"i":0,"mode":"assign","sure":true,"reason":"<נימוק>"}],"add":[{"keyword":"<מילה>","reason":"<נימוק>"}]}';
         const resp = await callWithRetry(ask, 8000);
         const text = textOf(resp);
         const answers = parseObj(text, "items");
@@ -673,7 +678,7 @@ Deno.serve(async (req) => {
         const modeOf = (a: any) => (MODES.includes(String(a?.mode)) ? String(a.mode) : a?.keep === true ? "assign" : "none");
         const items = list.map((k, i) => {
           const a = got.get(i);
-          return a ? item(k, modeOf(a), String(a.reason || ""), source.get(k.term) || "ranking")
+          return a ? item(k, modeOf(a), String(a.reason || ""), source.get(k.term) || "ranking", a.sure === false)
             : item(k, "none", "המערכת לא החזירה המלצה למילה הזו — החלט ידנית.", source.get(k.term) || "ranking");
         });
         const have = new Set(list.map((k) => k.term));

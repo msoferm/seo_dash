@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   MessagesSquare, Loader2, ExternalLink, Trash2, Plus, Pencil, Save, X, Settings2, ChevronDown, FolderPlus,
-  Search, Radar, CalendarClock, Square, Play, AlertTriangle,
+  Search, Radar, CalendarClock, Square, Play, AlertTriangle, ScanSearch,
 } from "lucide-react";
 import * as api from "../api";
 import type { ForumFolder, ForumSub, ForumScanRun, GlobalForumLead, ProspectStatus } from "../api";
@@ -166,24 +166,122 @@ function FolderCard({ folder, subs, total, fresh, scanning, onChanged }: {
 }
 
 /* ---------------- Scan settings: the team's explanations and examples ---------------- */
+type NoteMode = "text" | "link" | "qa";
+const NOTE_MODES: { k: NoteMode; label: string; hint: string }[] = [
+  { k: "text", label: "טקסט חופשי", hint: "כותבים עיקרון, הסבר או דוגמה במילים שלך." },
+  { k: "link", label: "קישור להודעה שכתבתי", hint: "מדביקים קישור להודעה שלך בפורום. המערכת קוראת אותה ואת השאלה שענית עליה, ומנסחת מזה תובנה לסורק." },
+  { k: "qa", label: "שאלה ותשובה", hint: "מדביקים את שאלת הגולש ואת התשובה שלך, והמערכת מנסחת מזה תובנה לסורק. מתאים גם לפורום שחוסם קריאה אוטומטית." },
+];
+
 function ScanSettings() {
   const qc = useQueryClient();
+  const [mode, setMode] = useState<NoteMode>("text");
   const [text, setText] = useState("");
+  const [url, setUrl] = useState("");
+  const [username, setUsername] = useState(() => { try { return localStorage.getItem("forum-username") || ""; } catch { return ""; } });
+  const [question, setQuestion] = useState("");
+  const [reply, setReply] = useState("");
+  // What the system understood from the example — editable, and saved only when the team says so.
+  const [insight, setInsight] = useState<{ text: string; question: string; reply: string; source: string } | null>(null);
   const { data: notes, isLoading } = useQuery({ queryKey: ["forum-scan-notes"], queryFn: api.listForumScanNotes });
   const inv = () => qc.invalidateQueries({ queryKey: ["forum-scan-notes"] });
-  const add = useMutation({ mutationFn: () => api.addForumScanNote(text.trim()), onSuccess: () => { setText(""); return inv(); } });
+  const add = useMutation({ mutationFn: (body: string) => api.addForumScanNote(body.trim()), onSuccess: () => { setText(""); setInsight(null); setUrl(""); setQuestion(""); setReply(""); return inv(); } });
   const del = useMutation({ mutationFn: (id: number) => api.deleteForumScanNote(id), onSuccess: inv });
+  const learn = useMutation({
+    mutationFn: () => api.learnForumExample(mode === "link" ? { url: url.trim(), username: username.trim() } : { question: question.trim(), reply: reply.trim() }),
+    onSuccess: (r) => {
+      if (mode === "link") { try { localStorage.setItem("forum-username", username.trim()); } catch { /* remembering the name is only a convenience */ } }
+      setInsight({ text: r.insight, question: r.question, reply: r.reply, source: r.source });
+    },
+  });
+  const pick = (m: NoteMode) => { setMode(m); setInsight(null); learn.reset(); add.reset(); };
+  const canScan = mode === "link" ? !!url.trim() && !!username.trim() : !!question.trim() && !!reply.trim();
+  const insightBody = () => (insight ? `${insight.text.trim()}${insight.source ? `\n\nמקור הדוגמה: ${insight.source}` : ""}` : "");
+
   return (
     <div className="mt-4 border-t border-slate-200 pt-4">
       <h4 className="font-semibold text-sm text-slate-800 mb-1 flex items-center gap-2"><Settings2 size={16} /> הסברים, עקרונות ודוגמאות לסורק</h4>
-      <p className="text-xs text-slate-500 mb-2">כל מה שנשמר כאן נטען מחדש לפני כל סריקה ומשמש את קלוד כבר בשלב איתור ההודעות, ואחר כך גם בניסוח התגובה. אפשר לכתוב עקרונות, וגם דוגמאות לקישורים שכבר שילבת בתגובות (השאלה, מה ענית, לאיזה עמוד קישרת ולמה).</p>
-      <textarea className="input" rows={5} value={text} onChange={(e) => setText(e.target.value)} placeholder="לדוגמה: בפורום עיצוב הבית שאלו על עלות שיפוץ מטבח. עניתי עם טווח מחירים וקישרתי למאמר על כתב כמויות, כי הוא מסביר איך בונים אומדן…" />
-      <div className="flex items-center gap-2 mt-2">
-        <button className="btn-primary text-sm py-1.5" disabled={!text.trim() || add.isPending} onClick={() => add.mutate()}>
-          {add.isPending ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />} שמור
-        </button>
-        {add.isError && <span className="text-sm text-rose-600">{errMsg(add.error)}</span>}
+      <p className="text-xs text-slate-500 mb-3">כל מה שנשמר כאן נטען מחדש לפני כל סריקה ומשמש את קלוד כבר בשלב איתור ההודעות, ואחר כך גם בניסוח התגובה.</p>
+
+      <div className="inline-flex rounded-lg border border-slate-300 overflow-hidden text-sm mb-2">
+        {NOTE_MODES.map((m, i) => (
+          <button key={m.k} className={`px-3 py-1.5 ${i ? "border-r border-slate-300" : ""} ${mode === m.k ? "bg-brand-600 text-white font-medium" : "bg-white text-slate-600 hover:bg-slate-50"}`} onClick={() => pick(m.k)}>{m.label}</button>
+        ))}
       </div>
+      <p className="text-xs text-slate-500 mb-2">{NOTE_MODES.find((m) => m.k === mode)!.hint}</p>
+
+      {mode === "text" && (
+        <>
+          <textarea className="input" rows={5} value={text} onChange={(e) => setText(e.target.value)} placeholder="לדוגמה: בפורום עיצוב הבית שאלו על עלות שיפוץ מטבח. עניתי עם טווח מחירים וקישרתי למאמר על כתב כמויות, כי הוא מסביר איך בונים את החישוב." />
+          <div className="flex items-center gap-2 mt-2">
+            <button className="btn-primary text-sm py-1.5" disabled={!text.trim() || add.isPending} onClick={() => add.mutate(text)}>
+              {add.isPending ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />} שמור
+            </button>
+            {add.isError && <span className="text-sm text-rose-600">{errMsg(add.error)}</span>}
+          </div>
+        </>
+      )}
+
+      {mode === "link" && (
+        <div className="grid gap-2 md:grid-cols-[1fr_220px]">
+          <div>
+            <label className="block text-xs text-slate-500 mb-1">קישור ישיר להודעה שכתבת</label>
+            <input className="input w-full" dir="ltr" placeholder="https://…" value={url} onChange={(e) => setUrl(e.target.value)} />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-500 mb-1">שם המשתמש שלך בפורום</label>
+            <input className="input w-full" placeholder="בדיוק כמו שהוא מופיע בפורום" value={username} onChange={(e) => setUsername(e.target.value)} />
+          </div>
+        </div>
+      )}
+
+      {mode === "qa" && (
+        <div className="grid gap-2 md:grid-cols-2">
+          <div>
+            <label className="block text-xs text-slate-500 mb-1">שאלת המשתמש</label>
+            <textarea className="input w-full" rows={6} placeholder="הדבק כאן את ההודעה של הגולש" value={question} onChange={(e) => setQuestion(e.target.value)} />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-500 mb-1">התשובה שלך</label>
+            <textarea className="input w-full" rows={6} placeholder="הדבק כאן את התשובה שכתבת, כולל הקישור אם היה" value={reply} onChange={(e) => setReply(e.target.value)} />
+          </div>
+        </div>
+      )}
+
+      {mode !== "text" && (
+        <>
+          <div className="flex items-center gap-2 mt-2 flex-wrap">
+            <button className="btn-primary text-sm py-1.5" disabled={!canScan || learn.isPending} onClick={() => { setInsight(null); learn.mutate(); }}>
+              {learn.isPending ? <Loader2 size={15} className="animate-spin" /> : <ScanSearch size={15} />} {learn.isPending ? "סורק ומנסח תובנה…" : "סריקה"}
+            </button>
+            {learn.isError && <span className="text-sm text-rose-600">{errMsg(learn.error)}</span>}
+          </div>
+          {insight && (
+            <div className="mt-3 rounded-xl border-2 border-violet-200 bg-violet-50 p-3">
+              <div className="text-sm font-semibold text-violet-900">מה המערכת הבינה (אפשר לערוך לפני השמירה)</div>
+              <p className="text-xs text-slate-600 mt-0.5 mb-2">זה הטקסט שהסורק יקרא לפני הסריקה הבאה. תקן, קצר או הוסף מה שחסר, ורק אז שמור.</p>
+              <textarea className="input w-full bg-white" rows={11} value={insight.text} onChange={(e) => setInsight({ ...insight, text: e.target.value })} />
+              {mode === "link" && (
+                <details className="mt-2 text-xs text-slate-600">
+                  <summary className="cursor-pointer">מה נקרא מהעמוד (לבדיקה שזוהתה ההודעה הנכונה)</summary>
+                  <div className="mt-1.5 grid gap-2 md:grid-cols-2">
+                    <div className="bg-white border border-slate-200 rounded-lg p-2"><b>השאלה:</b><p className="whitespace-pre-wrap break-words mt-1">{insight.question || "לא זוהתה"}</p></div>
+                    <div className="bg-white border border-slate-200 rounded-lg p-2"><b>התשובה שלך:</b><p className="whitespace-pre-wrap break-words mt-1">{insight.reply}</p></div>
+                  </div>
+                </details>
+              )}
+              <div className="flex items-center gap-2 mt-2">
+                <button className="btn-primary text-sm py-1.5" disabled={!insight.text.trim() || add.isPending} onClick={() => add.mutate(insightBody())}>
+                  {add.isPending ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />} שמור כהגדרה לסורק
+                </button>
+                <button className="btn-secondary text-sm py-1.5" disabled={add.isPending} onClick={() => setInsight(null)}>בטל</button>
+                {add.isError && <span className="text-sm text-rose-600">{errMsg(add.error)}</span>}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
       <div className="mt-4">
         <div className="text-xs font-semibold text-slate-500 mb-1">נשמרו עד עכשיו ({(notes || []).length})</div>
         {isLoading ? <Spinner /> : (notes || []).length === 0 ? (

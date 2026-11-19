@@ -13,12 +13,16 @@
  * Before every sub-forum the team's saved explanations/examples (forum_scan_notes) are reloaded and given to
  * Claude in BOTH stages: finding the relevant threads, and drafting the reply.
  * Nothing is posted anywhere — the team reviews each opportunity and posts by hand.
+ * POST { action: "learn", url, username } | { action: "learn", question, reply }
+ *                                         → turns one real reply of the team into an insight for the scanner. Nothing is
+ *                                           saved: the text comes back for the team to edit and save as a scan note.
+ * rev: 2026-11-19a (action "learn")
  * rev: 2026-11-18a
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { requireTeamMember, serviceClient } from "../_shared/supabase.ts";
 import { callClaude, DEFAULT_MODEL, textOf, extractJson } from "../_shared/anthropic.ts";
-import { fetchHtml, nextPageUrl, extractThreadLinks, extractSubforumLinks, extractFirstPost, forumUrlKey, isXenForo } from "../_shared/forum_html.ts";
+import { fetchHtml, htmlToText, nextPageUrl, extractThreadLinks, extractSubforumLinks, extractFirstPost, forumUrlKey, isXenForo } from "../_shared/forum_html.ts";
 
 // deno-lint-ignore no-explicit-any
 declare const EdgeRuntime: any;
@@ -316,6 +320,60 @@ Deno.serve(async (req) => {
       const work = runStep(sb, Number(body.run_id));
       if (typeof EdgeRuntime !== "undefined" && EdgeRuntime?.waitUntil) EdgeRuntime.waitUntil(work); else await work;
       return jsonResponse({ ok: true });
+    }
+
+    if (action === "learn") {
+      const url = String(body.url || "").trim();
+      const username = String(body.username || "").trim();
+      let question = String(body.question || "").trim();
+      let reply = String(body.reply || "").trim();
+      let source = "";
+      if (url) {
+        if (!/^https?:\/\//i.test(url)) return errorResponse("הקישור חייב להתחיל ב-http:// או https://", 400);
+        if (!username) return errorResponse("חסר שם המשתמש שלך בפורום, כדי לזהות איזו הודעה היא שלך", 400);
+        const page = await fetchHtml(url, 20000);
+        if (!page.html) {
+          return errorResponse(page.status === 403 || page.status === 401 || page.status === 429
+            ? `הפורום חוסם גישה אוטומטית (status ${page.status}), ולכן אי אפשר לקרוא את ההודעה מהקישור. השתמש באפשרות "שאלה ותשובה" והדבק את הטקסטים בעצמך.`
+            : `לא הצלחתי לקרוא את העמוד${page.status ? ` (status ${page.status})` : ""}. בדוק את הקישור, או השתמש באפשרות "שאלה ותשובה" והדבק את הטקסטים בעצמך.`, 502);
+        }
+        const text = htmlToText(page.html);
+        const at = text.toLowerCase().indexOf(username.toLowerCase());
+        if (at < 0) return errorResponse(`שם המשתמש "${username}" לא מופיע בעמוד הזה. בדוק שהשם כתוב בדיוק כמו בפורום ושהקישור מוביל לעמוד שבו ההודעה שלך (בדיון ארוך היא יכולה להיות בעמוד אחר).`, 400);
+        // The opening post is at the top; the team's message is around the user name. Keep both inside the budget.
+        const head = text.slice(0, 7000);
+        const around = at > 7000 ? text.slice(Math.max(7000, at - 5000), at + 6000) : text.slice(7000, 16000);
+        const firstPost = extractFirstPost(page.html);
+        const ask =
+          `זה טקסט של עמוד דיון בפורום. שם המשתמש של איש הצוות שלנו בפורום: "${username}".\n` +
+          "מצא בעמוד את ההודעה (או ההודעות) ש\"" + username + "\" כתב, ואת השאלה או ההודעה שהוא ענה עליה (בדרך כלל ההודעה הפותחת של הדיון, אלא אם ברור שהוא ענה למישהו אחר). " +
+          "העתק את שתיהן כלשונן, בלי חתימות, תאריכים, כפתורים ושאר טקסט של האתר. אם בתשובה יש קישור או הפניה לאתר — השאר אותם. אם אינך מוצא הודעה של המשתמש הזה החזר found=false.\n\n" +
+          (firstPost ? `ההודעה הפותחת (כפי שחולצה אוטומטית, לעזרה):\n${firstPost.slice(0, 2000)}\n\n` : "") +
+          `תחילת העמוד:\n${head}\n\n${around ? `המשך העמוד (האזור שבו מופיע שם המשתמש):\n${around}\n\n` : ""}` +
+          'החזר JSON בלבד: {"found":true,"question":"<השאלה>","reply":"<התשובה של איש הצוות>"}';
+        const r1 = await callClaude({ model: DEFAULT_MODEL, max_tokens: 3000, messages: [{ role: "user", content: ask }] });
+        let j: any = null;
+        try { j = extractJson(textOf(r1)); } catch { /* handled below */ }
+        if (!j || j.found === false || !String(j.reply || "").trim()) return errorResponse(`לא הצלחתי לזהות בעמוד הודעה של "${username}". אפשר להשתמש באפשרות "שאלה ותשובה" ולהדביק את הטקסטים בעצמך.`, 422);
+        question = String(j.question || "").trim(); reply = String(j.reply || "").trim(); source = url;
+      }
+      if (!question || !reply) return errorResponse("חסרה שאלת המשתמש או התשובה שלך", 400);
+      const { data: cl } = await sb.from("clients").select("name, domain").order("name");
+      const clientsLine = ((cl || []) as any[]).filter((c) => c.domain).map((c) => `${c.name} (${String(c.domain).replace(/^sc-domain:/, "")})`).join(", ");
+      const ask2 =
+        "אתה כותב הנחיה לסורק פורומים אוטומטי (מודל שפה) שמחפש בפורומים דיונים שבהם הצוות שלנו יכול לענות תשובה מועילה ולשלב בה קישור טבעי לאתר של לקוח. " +
+        "לפניך דוגמה אמיתית: שאלה של גולש בפורום, והתשובה שאיש הצוות שלנו כתב לו. הסק ממנה מה צריך ללמוד, וכתוב את זה כהנחיה שהסורק יקרא לפני הסריקה הבאה — גם בשלב איתור הדיונים וגם בשלב ניסוח התגובה.\n\n" +
+        (clientsLine ? `הלקוחות שלנו (כדי לזהות לאיזה אתר קישרנו): ${clientsLine}\n\n` : "") +
+        `שאלת הגולש:\n${question.slice(0, 4000)}\n\nהתשובה שלנו:\n${reply.slice(0, 5000)}\n\n` +
+        "כתוב בעברית פשוטה וברורה, עד 220 מילים, בפנייה ישירה לסורק (\"חפש…\", \"כשאתה מנסח…\"), במבנה הזה בדיוק (כותרת כל חלק בשורה משלה):\n" +
+        "מה היה כאן: משפט עד שניים — מה הגולש שאל, ומה ענינו (כולל לאיזה עמוד קישרנו, אם קישרנו).\n" +
+        "מה אפשר ללמוד מזה: 2–4 נקודות — איזה סוג שאלות ודיונים כדאי לאתר (נושא, ניסוח, שלב שבו הגולש נמצא, סימנים בכותרת או בתוכן), ולמה התשובה והקישור התאימו כאן.\n" +
+        "איך לנסח תגובה במקרה דומה: 2–4 נקודות — הטון, האורך, מה נותנים לגולש לפני הקישור, איפה ואיך הקישור משתלב, ומה לא לעשות.\n" +
+        "הסתמך רק על מה שכתוב בדוגמה; אל תמציא פרטים, ואם משהו לא ברור מהדוגמה — אל תכלול אותו. בלי הקדמות ובלי סיכום.";
+      const r2 = await callClaude({ model: DEFAULT_MODEL, max_tokens: 1500, messages: [{ role: "user", content: ask2 }] });
+      const insight = textOf(r2).trim();
+      if (!insight) return errorResponse("המערכת לא החזירה תובנה. נסה שוב.", 502);
+      return jsonResponse({ insight, question, reply, source });
     }
 
     if (action === "discover") {

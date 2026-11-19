@@ -7,14 +7,14 @@
  */
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { requireTeamMember } from "../_shared/supabase.ts";
-import { getValidAccessToken, gscQuery, gscDailyTotals, resolveRange } from "../_shared/google.ts";
+import { getValidAccessToken, gscQuery, gscQueryPageRange, gscDailyTotals, resolveRange } from "../_shared/google.ts";
 
 Deno.serve(async (req) => {
   const cors = handleCors(req);
   if (cors) return cors;
   try {
     const { sb } = await requireTeamMember(req);
-    const { client_id, days = 90, from, to } = await req.json();
+    const { client_id, days = 90, from, to, mode } = await req.json();
     const { data: client } = await sb.from("clients").select("*").eq("id", client_id).maybeSingle();
     if (!client) return errorResponse("לקוח לא נמצא", 404);
     if (!client.google_token_json) return errorResponse("הלקוח לא מחובר ל-Google", 400);
@@ -26,6 +26,36 @@ Deno.serve(async (req) => {
     }
 
     const { startDate, endDate } = resolveRange(days, from, to);
+
+    // mode "range": the full query × page picture for exactly this range (see gscQueryPageRange). Stored apart from
+    // the daily detail and preferred by gsc_page_query_map for the same range. Nothing else is touched.
+    if (mode === "range") {
+      if (!from || !to) return errorResponse("חסר טווח תאריכים", 400);
+      const rows = await gscQueryPageRange(token, client.gsc_property, from, to);
+      // Fetched fine but empty (a site with no data) — keep the previous behaviour rather than store an empty range.
+      if (!rows.length) return jsonResponse({ rows: 0, from, to, stored: false });
+      await sb.from("gsc_range_fetches").delete().eq("client_id", client_id).eq("date_from", from).eq("date_to", to);
+      await sb.from("gsc_range_rows").delete().eq("client_id", client_id).eq("date_from", from).eq("date_to", to);
+      const inserts = rows.filter((r) => r.term && r.page).map((r) => ({ client_id, date_from: from, date_to: to, page: r.page, term: r.term, clicks: r.clicks, impressions: r.impressions, position: r.position }));
+      for (let i = 0; i < inserts.length; i += 1000) {
+        const { error } = await sb.from("gsc_range_rows").insert(inserts.slice(i, i + 1000));
+        if (error) {
+          await sb.from("gsc_range_rows").delete().eq("client_id", client_id).eq("date_from", from).eq("date_to", to);
+          throw new Error("gsc_range_rows insert failed: " + error.message);
+        }
+      }
+      // The range counts as available only once all its rows are in.
+      const { error: fe } = await sb.from("gsc_range_fetches").insert({ client_id, date_from: from, date_to: to, row_count: inserts.length });
+      if (fe) throw new Error("gsc_range_fetches insert failed: " + fe.message);
+      // Ranges of earlier days are no longer looked at — clear them so the table stays small.
+      const old = new Date(Date.now() - 7 * 86400000).toISOString();
+      const { data: stale } = await sb.from("gsc_range_fetches").select("date_from, date_to").eq("client_id", client_id).lt("fetched_at", old);
+      for (const s of stale || []) {
+        await sb.from("gsc_range_fetches").delete().eq("client_id", client_id).eq("date_from", s.date_from).eq("date_to", s.date_to);
+        await sb.from("gsc_range_rows").delete().eq("client_id", client_id).eq("date_from", s.date_from).eq("date_to", s.date_to);
+      }
+      return jsonResponse({ rows: inserts.length, impressions: inserts.reduce((n, r) => n + r.impressions, 0), clicks: inserts.reduce((n, r) => n + r.clicks, 0), from, to, stored: true });
+    }
 
     // 1) Accurate daily totals — replace only this range, then insert.
     const totals = await gscDailyTotals(token, client.gsc_property, startDate, endDate);
