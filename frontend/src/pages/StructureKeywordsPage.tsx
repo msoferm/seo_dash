@@ -14,6 +14,22 @@ import StructureAiPlan, { type Selection } from "../components/StructureAiPlan";
 import KeywordClassifier, { SkippedKeywordsTable, useSkipKeywords } from "../components/KeywordClassifier";
 import { decisionColor, SELECTED_COLOR } from "../lib/decisionColors";
 
+/** The date `months` months before today, as yyyy-mm-dd. */
+function monthsBack(months: number): string { const d = new Date(); d.setMonth(d.getMonth() - months); return fmt(d); }
+const PERIODS: [number, string][] = [[1, "חודש"], [3, "3 חודשים"], [6, "6 חודשים"], [12, "12 חודשים"], [16, "16 חודשים"]];
+/** "19.11.2025" */
+const heDate = (iso: string) => { const [y, m, d] = iso.split("-"); return `${Number(d)}.${Number(m)}.${y}`; };
+/** How long a range is, in words: whole months when it is (about) a whole number of months, else days. */
+function rangeLength(from: string, to: string): string {
+  const a = new Date(from), b = new Date(to);
+  const days = Math.round((b.getTime() - a.getTime()) / 86400000) + 1;
+  let months = (b.getFullYear() - a.getFullYear()) * 12 + (b.getMonth() - a.getMonth());
+  const rest = b.getDate() - a.getDate();
+  if (rest < -3) months--;
+  if (months < 1) return `${days} ימים`;
+  const exact = Math.abs(rest) <= 3 || Math.abs(rest) >= 27;
+  return `${exact ? "" : "כ-"}${months === 1 ? "חודש אחד" : `${months} חודשים`} (${days} ימים)`;
+}
 function fmt(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
@@ -136,7 +152,7 @@ export default function StructureKeywordsPage() {
   const qc = useQueryClient();
 
   const today = new Date();
-  const [from, setFrom] = useState(fmt(new Date(today.getTime() - 90 * 86400000)));
+  const [from, setFrom] = useState(monthsBack(3));
   const [to, setTo] = useState(fmt(today));
   const [q, setQ] = useState("");
   const [onlyCannibal, setOnlyCannibal] = useState(false);
@@ -601,21 +617,34 @@ export default function StructureKeywordsPage() {
             <input type="date" className="input" value={to} min={from} onChange={(e) => setTo(e.target.value)} />
           </div>
           <div className="flex items-center gap-1 flex-wrap pb-1">
-            <span className="text-xs text-slate-500">או:</span>
-            {[[3, "3 חודשים"], [6, "6 חודשים"], [12, "12 חודשים"], [16, "16 חודשים"]].map(([m, label]) => (
-              <button key={m} className="text-xs px-2 py-1 rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-50"
-                onClick={() => { const d = new Date(); const t = fmt(d); d.setMonth(d.getMonth() - (m as number)); setFrom(fmt(d)); setTo(t); }}>{label}</button>
-            ))}
+            <span className="text-xs text-slate-500">או תקופה מוכנה עד היום:</span>
+            {PERIODS.map(([m, label]) => {
+              const on = to === fmt(new Date()) && from === monthsBack(m);
+              return (
+                <button key={m} type="button" aria-pressed={on}
+                  className={`text-xs px-2.5 py-1.5 rounded-lg border ${on ? "bg-brand-600 border-brand-600 text-white font-medium" : "border-slate-300 text-slate-600 hover:bg-slate-50"}`}
+                  onClick={() => { setFrom(monthsBack(m)); setTo(fmt(new Date())); }}>{label}</button>
+              );
+            })}
           </div>
-          <button className="btn-secondary" onClick={() => refreshAll()} disabled={isFetching || forcing} title="מושך עכשיו מסרצ׳ קונסול את הנתונים המלאים של התאריכים האלה">
-            {isFetching || forcing ? <Loader2 size={16} className="animate-spin" /> : <Search size={16} />} רענן נתונים
+          <button type="button" className="btn-primary" onClick={() => refreshAll()} disabled={isFetching || forcing || gscRange.isLoading} title="מושך עכשיו מסרצ׳ קונסול את הנתונים המלאים של התקופה שנבחרה">
+            {isFetching || forcing || gscRange.isLoading ? <Loader2 size={16} className="animate-spin" /> : <Search size={16} />} סרוק את התקופה
           </button>
         </div>
-        <div className="text-xs mt-2">
-          {gscRange.isLoading || forcing ? <span className="text-slate-500">מושך את הנתונים המלאים מסרצ׳ קונסול לתאריכים האלה…</span>
-            : gscRange.isError ? <span className="text-amber-700">לא הצלחתי למשוך את הנתונים המלאים מסרצ׳ קונסול ({(gscRange.error as Error).message.slice(0, 140)}). מוצגים הנתונים היומיים שנשמרו במערכת, והם חלקיים: חשיפות ומיקומים לפי עמוד עשויים להיות שונים ממה שמופיע בסרצ׳ קונסול.</span>
-            : gscRange.data?.fetched_at ? <span className="text-emerald-700">נתונים מלאים מסרצ׳ קונסול לתאריכים האלה ({gscRange.data.rows.toLocaleString("he-IL")} צירופי מילה ועמוד), נמשכו ב-{new Date(gscRange.data.fetched_at).toLocaleString("he-IL", { dateStyle: "short", timeStyle: "short" })}.</span>
-            : <span className="text-amber-700">סרצ׳ קונסול לא החזיר נתונים לתאריכים האלה. מוצגים הנתונים היומיים שנשמרו במערכת, והם חלקיים.</span>}
+        <div className="text-sm mt-3">
+          {gscRange.isLoading || forcing ? <span className="text-slate-500">סורק את סרצ׳ קונסול: {heDate(from)} עד {heDate(to)} · {rangeLength(from, to)}…</span>
+            : gscRange.isError ? <span className="text-amber-700">הסריקה של {heDate(from)} עד {heDate(to)} נכשלה ({(gscRange.error as Error).message.slice(0, 140)}). מוצגים הנתונים היומיים שנשמרו במערכת, והם חלקיים: חשיפות ומיקומים לפי עמוד עשויים להיות שונים ממה שמופיע בסרצ׳ קונסול.</span>
+            : gscRange.data?.fetched_at ? (
+              <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg px-3 py-2">
+                <b>הסריקה הושלמה.</b> טווח התאריכים: <b>{heDate(from)} עד {heDate(to)}</b> · אורך התקופה: <b>{rangeLength(from, to)}</b> · {gscRange.data.rows.toLocaleString("he-IL")} צירופי מילה ועמוד · נסרק ב-{new Date(gscRange.data.fetched_at).toLocaleString("he-IL", { dateStyle: "short", timeStyle: "short" })}.
+                {(fileKws || []).length > 0 && (
+                  <div className="text-xs text-emerald-800 mt-1">
+                    קבצים שהעלית: {(fileKws || []).length.toLocaleString("he-IL")} מילים. {((fileKws || []).length - fileOnly.length).toLocaleString("he-IL")} מהן מופיעות גם בסריקה ונספרות פעם אחת בלבד (בלי כפילות), ו-{fileOnly.length.toLocaleString("he-IL")} מופיעות רק בקבצים ונוספו לרשימה.
+                  </div>
+                )}
+              </div>
+            )
+            : <span className="text-amber-700">סרצ׳ קונסול לא החזיר נתונים ל-{heDate(from)} עד {heDate(to)}. מוצגים הנתונים היומיים שנשמרו במערכת, והם חלקיים.</span>}
         </div>
       </div>
 
